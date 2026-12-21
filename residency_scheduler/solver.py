@@ -8,9 +8,11 @@ from datetime import date, timedelta
 import pandas as pd
 from ortools.sat.python import cp_model
 
+from residency_scheduler.db import scheduling_transaction
 from residency_scheduler.repository import (
 	HARD_UNAVAILABLE_TYPES,
 	SCHEDULE_RULE_TYPES,
+	get_assignments,
 	get_expanded_schedule_requests,
 	get_period,
 	get_prior_assignment_history,
@@ -44,12 +46,21 @@ class SolverResult:
 	warnings: list[str]
 
 
+def _schedule_snapshot(period_id: int):
+	return (
+		get_period(period_id),
+		get_residents(active_only=True),
+		get_expanded_schedule_requests(period_id),
+		get_schedule_rules(period_id).sort_values("id").reset_index(drop=True),
+		get_prior_assignment_history(period_id, months=3),
+		get_assignments(period_id),
+	)
+
+
 def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int | None = None) -> SolverResult:
-	period = get_period(period_id)
-	residents = get_residents(active_only=True)
-	requests = get_expanded_schedule_requests(period_id)
-	rules = get_schedule_rules(period_id)
-	prior_history = get_prior_assignment_history(period_id, months=3)
+	with scheduling_transaction():
+		original = _schedule_snapshot(period_id)
+	period, residents, requests, rules, prior_history, _ = original
 	dates = _month_dates(period["year"], period["month"])
 	required_count = int(period["required_count"])
 
@@ -263,9 +274,14 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 					}
 				)
 
-	save_assignments(period_id, assignments)
-	result = SolverResult(status_name, assignments, float(solver.ObjectiveValue()), [])
-	record_solver_run(period_id, result.status, result.objective_score, result.warnings)
+	with scheduling_transaction():
+		current = _schedule_snapshot(period_id)
+		if original[0] != current[0] or any(not before.equals(after) for before, after in zip(original[1:], current[1:])):
+			result = SolverResult("STALE_INPUT", [], None, ["The schedule or its inputs changed during generation. Run the scheduler again."])
+		else:
+			save_assignments(period_id, assignments)
+			result = SolverResult(status_name, assignments, float(solver.ObjectiveValue()), [])
+		record_solver_run(period_id, result.status, result.objective_score, result.warnings)
 	return result
 
 

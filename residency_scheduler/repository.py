@@ -9,7 +9,7 @@ from typing import Iterable
 import pandas as pd
 
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
-from residency_scheduler.db import get_connection, seed_calendar_months
+from residency_scheduler.db import get_connection, scheduling_transaction, seed_calendar_months
 from residency_scheduler.shift_categories import (
 	SHIFT_CATEGORY_BY_WEEKDAY,
 	SHIFT_CATEGORY_WEIGHTS,
@@ -203,7 +203,14 @@ def get_resident_options(active_only: bool = True) -> dict[str, int]:
 	return {resident_label(row): int(row.id) for row in residents.itertuples()}
 
 
-def save_residents(df: pd.DataFrame) -> None:
+class StaleRosterError(ValueError):
+	pass
+
+
+@scheduling_transaction()
+def save_residents(df: pd.DataFrame, *, original: pd.DataFrame | None = None) -> None:
+	if original is not None and not get_residents().equals(original):
+		raise StaleRosterError("The roster changed in another session. Review the updated roster and try again.")
 	required_columns = ["id", "name", "email", "max_shifts", "min_shifts", "weight", "color", "active"]
 	clean = df.copy()
 
@@ -1338,6 +1345,7 @@ def delete_schedule_assignments(period_id: int) -> int:
 		return int(cursor.rowcount)
 
 
+@scheduling_transaction()
 def update_assignment_resident(
 	assignment_id: int,
 	resident_id: int,
@@ -1382,6 +1390,7 @@ def update_assignment_resident(
 			)
 
 
+@scheduling_transaction()
 def swap_assignment_residents(
 	first_assignment_id: int,
 	second_assignment_id: int,

@@ -6,8 +6,9 @@ from urllib.parse import quote
 
 from residency_scheduler.auth import require_page_auth
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
-from residency_scheduler.cache import clear_all_data_caches, get_cached_residents
-from residency_scheduler.repository import save_residents
+from residency_scheduler.cache import clear_all_data_caches
+from residency_scheduler.db import get_database_url
+from residency_scheduler.repository import StaleRosterError, get_residents, save_residents
 from residency_scheduler.ui import flash_error, flash_success, render_page_header, render_user_guide
 
 require_page_auth(administrator_only=True)
@@ -63,7 +64,13 @@ render_user_guide(
 	""",
 )
 
-existing = get_cached_residents(active_only=False)
+database_url = get_database_url()
+snapshot = st.session_state.get("resident_roster_snapshot")
+if snapshot is None or snapshot[0] != database_url:
+	snapshot = (database_url, get_residents())
+	st.session_state["resident_roster_snapshot"] = snapshot
+original = snapshot[1]
+existing = original.copy()
 active_existing = existing[existing["active"].astype(int) == 1] if not existing.empty else existing
 
 if existing.empty:
@@ -123,10 +130,14 @@ edited = st.data_editor(
 
 if st.button("Save residents", type="primary"):
 	try:
-		save_residents(_restore_hidden_ids(edited, existing))
+		save_residents(_restore_hidden_ids(edited, existing), original=original)
+	except StaleRosterError as exc:
+		st.session_state.pop("resident_roster_snapshot", None)
+		flash_error(str(exc))
 	except ValueError as exc:
 		flash_error(str(exc))
 	else:
+		st.session_state.pop("resident_roster_snapshot", None)
 		clear_all_data_caches()
 		flash_success("Residents saved.")
 	st.rerun()

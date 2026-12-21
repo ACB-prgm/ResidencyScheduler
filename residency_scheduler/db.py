@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import calendar
 import os
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ CACHE_DB_PATH = DB_DIR / "residency_scheduler_cache.sqlite"
 
 _ENGINE: Engine | None = None
 _ENGINE_URL: str | None = None
+_SCHEDULING_CONNECTION: ContextVar[AppConnection | None] = ContextVar("scheduling_connection", default=None)
 
 
 class ResultRow(dict):
@@ -184,7 +187,10 @@ def reset_engine() -> None:
 	_ENGINE_URL = None
 
 
-def get_connection() -> AppConnection:
+def get_connection():
+	conn = _SCHEDULING_CONNECTION.get()
+	if conn is not None:
+		return nullcontext(conn)
 	last_error: Exception | None = None
 	for _ in range(2):
 		try:
@@ -195,6 +201,24 @@ def get_connection() -> AppConnection:
 	if last_error is not None:
 		raise last_error
 	return AppConnection()
+
+
+@contextmanager
+def scheduling_transaction():
+	"""Keep the schedule stable for a short read or compare-and-write transaction."""
+	with get_connection() as conn:
+		if conn.dialect == "sqlite":
+			conn.execute("BEGIN IMMEDIATE")
+		else:
+			conn.execute(
+				"LOCK TABLE residents, schedule_periods, schedule_requests, recurring_preferences, "
+				"schedule_rules, assignments IN SHARE ROW EXCLUSIVE MODE"
+			)
+		token = _SCHEDULING_CONNECTION.set(conn)
+		try:
+			yield conn
+		finally:
+			_SCHEDULING_CONNECTION.reset(token)
 
 
 def init_db() -> None:

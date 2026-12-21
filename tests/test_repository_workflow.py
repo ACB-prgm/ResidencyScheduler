@@ -6,6 +6,7 @@ import pytest
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
 from residency_scheduler.db import get_connection, init_db
 from residency_scheduler.repository import (
+	StaleRosterError,
 	create_recurring_preference,
 	create_schedule_rule,
 	create_schedule_request,
@@ -1012,3 +1013,14 @@ def test_resident_availability_mutations_require_ownership(isolated_db):
 
 	delete_schedule_request(request_id, owner_id=2)
 	delete_recurring_preference(preference_id, owner_id=2)
+
+
+def test_stale_roster_save_preserves_a_new_resident(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}]))
+	original = get_residents()
+	save_residents(pd.concat([original, pd.DataFrame([{"name": "Ben"}])], ignore_index=True))
+
+	with pytest.raises(StaleRosterError):
+		save_residents(original.assign(name="Ada Updated"), original=original)
+
+	assert get_residents(active_only=True)["name"].tolist() == ["Ada", "Ben"]
