@@ -20,8 +20,20 @@ from residency_scheduler.ui import flash_success, render_card_action_styles, ren
 
 RULE_TYPE_LABELS = {
 	"weekday_count": "Weekday count",
-	"weekday_pair_count": "Weekday pair count",
+	"weekday_pair_count": "Weekday pair count (City of Hope)",
 	"away_rotation": "Away rotation",
+}
+RULE_TYPE_HELP = {
+	"weekday_count": "Set how many shifts the resident should work on one weekday this month. For example, a target of 2 for Friday means two Friday shifts.",
+	"weekday_pair_count": (
+		"Set how many pairs of consecutive shifts the resident should work this month. A Friday–Saturday pair counts only "
+		"when the resident works both shifts on the same weekend. For City of Hope coverage, add an Away rotation rule "
+		"and a hard Friday–Saturday pair rule with a target of 1."
+	),
+	"away_rotation": (
+		"Use Hard to keep the resident off call this month except for shifts explicitly required by another hard rule "
+		"or assignment. Use Soft if the resident can still take call when needed."
+	),
 }
 RULE_TYPE_BY_LABEL = {label: value for value, label in RULE_TYPE_LABELS.items()}
 
@@ -54,11 +66,11 @@ render_user_guide(
 	Use this page for month-specific rules that go beyond simple availability.
 
 	- **Weekday count:** requires a resident to work exactly the target number of a selected weekday.
-	- **Weekday pair count:** requires adjacent paired weekdays, such as one Friday+Saturday pair.
+	- **Weekday pair count (City of Hope):** requires adjacent paired weekdays, such as one Friday+Saturday pair.
 	- **Away rotation:** keeps a resident off ordinary call assignments for the month unless another hard assign/rule explicitly requires dates.
 	- **Priority:** hard rules must be honored; soft rules influence the solver score but can be missed if needed.
 
-	Example: for an away rotation with required City of Hope weekend coverage, add an Away rotation rule plus a Weekday pair count rule for Friday and Saturday with target count 1. Keep rules hard unless the solver may miss the target when needed.
+	Example: for an away rotation with required City of Hope weekend coverage, add an Away rotation rule plus a Weekday pair count (City of Hope) rule for Friday and Saturday with target count 1. Keep rules hard unless the solver may miss the target when needed.
 	""",
 )
 render_card_action_styles()
@@ -154,6 +166,7 @@ with form_col:
 	st.subheader("Edit Rule" if is_editing_rule else "+ Add Rule")
 	selected_rule_label = st.selectbox("Rule type", list(RULE_TYPE_BY_LABEL.keys()), key=rule_type_key)
 	selected_rule_type = RULE_TYPE_BY_LABEL[selected_rule_label]
+	st.caption(RULE_TYPE_HELP[selected_rule_type])
 
 	with st.form("add_special_rule_form"):
 		resident_label = st.selectbox("Resident", list(resident_options.keys()), key=rule_resident_key)
