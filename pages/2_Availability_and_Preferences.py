@@ -28,7 +28,6 @@ from residency_scheduler.repository import (
 )
 from residency_scheduler.ui import (
 	flash_success,
-	render_card_action_styles,
 	render_page_header,
 	render_user_guide,
 )
@@ -133,7 +132,6 @@ render_user_guide(
 	Deleting a dated or recurring entry removes only that saved entry. Recurring entries remain visible if a resident becomes inactive, but inactive residents are not included in solver inputs.
 	""",
 )
-render_card_action_styles()
 
 all_residents = get_cached_residents(active_only=False)
 if owner_id is not None:
@@ -339,23 +337,21 @@ with dated_tab:
 		else:
 			for _, row in shown.iterrows():
 				with st.container(border=True):
-					details, actions = st.columns([2.2, 1], gap="medium")
-					with details:
-						inactive = " · Inactive" if not bool(row["resident_active"]) else ""
-						st.markdown(f"**{row['resident']}**{inactive}")
-						st.write(_display_type(row["request_type"]))
-						date_label = row["start_date"] if row["start_date"] == row["end_date"] else f"{row['start_date']} to {row['end_date']}"
-						st.caption(f"Dates: {date_label}")
-						st.caption(f"Priority: {str(row['priority']).title()}")
-						if row["reason"]:
-							st.caption(f"Description: {row['reason']}")
-					with actions:
+					inactive = " · Inactive" if not bool(row["resident_active"]) else ""
+					st.markdown(f"**{row['resident']}**{inactive}")
+					st.write(_display_type(row["request_type"]))
+					date_label = row["start_date"] if row["start_date"] == row["end_date"] else f"{row['start_date']} to {row['end_date']}"
+					st.caption(f"Dates: {date_label}")
+					st.caption(f"Priority: {str(row['priority']).title()}")
+					if row["reason"]:
+						st.caption(f"Description: {row['reason']}")
+					with st.container(horizontal=True, gap="small"):
 						if not can_edit_dated(row):
 							continue
-						if st.button("Edit", key=f"edit_dated_{int(row['id'])}", width="stretch"):
+						if st.button("Edit", key=f"edit_dated_{int(row['id'])}"):
 							load_dated(row)
 							st.rerun()
-						if st.button("Delete", key=f"delete_dated_{int(row['id'])}", width="stretch"):
+						if st.button("Delete", key=f"delete_dated_{int(row['id'])}"):
 							try:
 								delete_schedule_request(int(row["id"]), owner_id=owner_id)
 							except ValueError as exc:
@@ -528,21 +524,19 @@ with recurring_tab:
 		else:
 			for _, row in shown.iterrows():
 				with st.container(border=True):
-					details, actions = st.columns([2.2, 1], gap="medium")
-					with details:
-						inactive = " · Inactive" if not bool(row["resident_active"]) else ""
-						st.markdown(f"**{row['resident']}**{inactive}")
-						st.write(_display_type(row["request_type"]))
-						end_label = row["effective_end_date"] if pd.notna(row["effective_end_date"]) else "Indefinite"
-						st.caption(f"Every {WEEKDAY_NAMES[int(row['weekday'])]} · {row['effective_start_date']} to {end_label}")
-						st.caption("Priority: Soft")
-						if row["reason"]:
-							st.caption(f"Description: {row['reason']}")
-					with actions:
-						if st.button("Edit", key=f"edit_recurring_{int(row['id'])}", width="stretch"):
+					inactive = " · Inactive" if not bool(row["resident_active"]) else ""
+					st.markdown(f"**{row['resident']}**{inactive}")
+					st.write(_display_type(row["request_type"]))
+					end_label = row["effective_end_date"] if pd.notna(row["effective_end_date"]) else "Indefinite"
+					st.caption(f"Every {WEEKDAY_NAMES[int(row['weekday'])]} · {row['effective_start_date']} to {end_label}")
+					st.caption("Priority: Soft")
+					if row["reason"]:
+						st.caption(f"Description: {row['reason']}")
+					with st.container(horizontal=True, gap="small"):
+						if st.button("Edit", key=f"edit_recurring_{int(row['id'])}"):
 							load_recurring(row)
 							st.rerun()
-						if st.button("Delete", key=f"delete_recurring_{int(row['id'])}", width="stretch"):
+						if st.button("Delete", key=f"delete_recurring_{int(row['id'])}"):
 							try:
 								delete_recurring_preference(int(row["id"]), owner_id=owner_id)
 							except ValueError as exc:
