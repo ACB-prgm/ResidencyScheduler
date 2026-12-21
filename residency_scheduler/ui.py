@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from base64 import b64encode
 from datetime import date
 from pathlib import Path
 
@@ -21,8 +22,12 @@ LOGO_PATH = Path(__file__).resolve().parents[1] / "assets" / "residency_schedule
 
 def render_sidebar_logo(streamlit_module=st) -> None:
 	"""Render the app logo at the top of the sidebar when the asset is available."""
-	if LOGO_PATH.exists():
-		streamlit_module.image(str(LOGO_PATH), width="stretch")
+	if LOGO_PATH.is_file():
+		# Serve the logo with the page so it does not depend on a Streamlit media URL.
+		logo = b64encode(LOGO_PATH.read_bytes()).decode("ascii")
+		streamlit_module.html(
+			f'<img src="data:image/png;base64,{logo}" alt="Residency Scheduler" style="display:block;width:100%;height:auto">'
+		)
 
 
 def render_page_header(title: str, caption: str, month_location: str | None = None) -> int | None:

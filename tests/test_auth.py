@@ -597,7 +597,10 @@ def test_unauthenticated_gate_stops_before_scheduler_content(monkeypatch):
 		raise AssertionError("require_google_auth should stop unauthenticated execution")
 
 	assert stub.stopped
-	assert stub.images
+	assert any(
+		'<img src="data:image/png;base64,' in value and 'alt="Residency Scheduler"' in value
+		for value in stub.htmls
+	)
 	assert not stub.errors
 	assert any("Only the administrator" in value for value in stub.markdowns)
 
