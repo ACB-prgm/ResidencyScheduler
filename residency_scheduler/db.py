@@ -60,6 +60,7 @@ class AppConnection:
 		self._engine = get_engine()
 		self._raw = self._engine.raw_connection()
 		self.dialect = self._engine.dialect.name
+		self._restore_foreign_keys = False
 		if self.dialect == "sqlite":
 			self.execute("PRAGMA foreign_keys = ON")
 
@@ -79,9 +80,19 @@ class AppConnection:
 					raise
 		finally:
 			try:
+				if self._restore_foreign_keys:
+					self.execute("PRAGMA foreign_keys = ON")
 				self._raw.close()
 			except Exception:
+				self._raw.invalidate()
 				reset_engine()
+
+	def begin_schema_upgrade(self) -> None:
+		if self.dialect == "sqlite":
+			# SQLite only changes foreign-key enforcement outside a transaction.
+			self.execute("PRAGMA foreign_keys = OFF")
+			self._restore_foreign_keys = True
+			self.execute("BEGIN IMMEDIATE")
 
 	def execute(self, query: str, params: tuple | list | None = None) -> ResultCursor:
 		cursor = self._raw.cursor()
@@ -191,9 +202,14 @@ def init_db() -> None:
 	for _ in range(3):
 		try:
 			with get_connection() as conn:
+				conn.begin_schema_upgrade()
 				_prepare_schema(conn)
 				conn.run_script(_schema_sql(conn.dialect))
 				seed_calendar_months(conn)
+				if conn.dialect == "sqlite":
+					violation = conn.execute("PRAGMA foreign_key_check").fetchone()
+					if violation is not None:
+						raise ValueError(f"Database upgrade would leave an invalid reference in {violation['table']}.")
 			return
 		except (DBAPIError, OperationalError, OSError) as exc:
 			last_error = exc
@@ -422,7 +438,6 @@ def _prepare_schedule_period_schema(conn: AppConnection) -> None:
 	keeper_ids = _schedule_period_keeper_ids(conn)
 	if not keeper_ids:
 		keeper_ids = set()
-	conn.execute("PRAGMA foreign_keys = OFF")
 	for child_table in ["schedule_requests", "schedule_rules", "assignments", "schedule_runs"]:
 		if _table_exists(conn, child_table):
 			if "period_id" not in _table_columns(conn, child_table):
@@ -458,7 +473,6 @@ def _prepare_schedule_period_schema(conn: AppConnection) -> None:
 	)
 	conn.execute("DROP TABLE schedule_periods")
 	conn.execute("ALTER TABLE schedule_periods_new RENAME TO schedule_periods")
-	conn.execute("PRAGMA foreign_keys = ON")
 
 
 def _schedule_period_keeper_ids(conn: AppConnection) -> set[int]:
@@ -495,7 +509,6 @@ def _prepare_schedule_request_schema(conn: AppConnection) -> None:
 		columns = _table_columns(conn, "schedule_requests")
 		created_expr = "COALESCE(created_at, CURRENT_TIMESTAMP)" if "created_at" in columns else "CURRENT_TIMESTAMP"
 		updated_expr = "COALESCE(updated_at, CURRENT_TIMESTAMP)" if "updated_at" in columns else "CURRENT_TIMESTAMP"
-		conn.execute("PRAGMA foreign_keys = OFF")
 		conn.execute(
 			"""
 			CREATE TABLE schedule_requests_new (
@@ -523,7 +536,6 @@ def _prepare_schedule_request_schema(conn: AppConnection) -> None:
 		)
 		conn.execute("DROP TABLE schedule_requests")
 		conn.execute("ALTER TABLE schedule_requests_new RENAME TO schedule_requests")
-		conn.execute("PRAGMA foreign_keys = ON")
 		return
 
 	conn.execute("ALTER TABLE schedule_requests DROP COLUMN period_id")

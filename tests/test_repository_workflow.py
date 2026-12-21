@@ -198,6 +198,27 @@ def test_recurring_schema_initialization_is_non_destructive(isolated_db):
 	assert row["reason"] == "Existing"
 
 
+def test_legacy_period_migration_preserves_schedule_during_color_backfill(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}]))
+	period_id = get_or_create_schedule_period(2026, 9)
+	save_assignments(period_id, [{"work_date": "2026-09-01", "resident_id": 1}])
+	create_schedule_rule(period_id, 1, "away_rotation")
+	record_solver_run(period_id, "FEASIBLE", 0, [])
+	with get_connection() as conn:
+		conn.execute("ALTER TABLE schedule_periods ADD COLUMN draft_name TEXT")
+		conn.execute("UPDATE residents SET color = NULL")
+
+	for _ in range(2):
+		init_db()
+		assert get_assignments(period_id)["resident_id"].tolist() == [1]
+		assert get_schedule_rules(period_id)["rule_type"].tolist() == ["away_rotation"]
+		assert get_schedule_runs(period_id)["solver_status"].tolist() == ["FEASIBLE"]
+		assert get_residents().iloc[0]["color"]
+		with get_connection() as conn:
+			assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+			assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
 def test_recurring_preference_crud_and_soft_priority(isolated_db):
 	save_residents(
 		pd.DataFrame(
