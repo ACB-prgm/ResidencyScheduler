@@ -269,7 +269,7 @@ if not assignments.empty:
 		st.markdown("### Preference violations")
 		violations = month_context["preference_violations"]
 		if violations.empty:
-			st.success("No prefer-off violations in the current schedule.")
+			st.success("No soft time-off violations in the current schedule.")
 		else:
 			display_violations = violations.rename(columns={"reason": "Description"})
 			st.dataframe(display_violations, width="stretch", hide_index=True)
@@ -345,9 +345,10 @@ if not assignments.empty:
 						for label, assignment_id in assignment_options.items()
 						if assignment_id != from_assignment_id
 						and int(assignments_by_id[assignment_id].resident_id) != from_resident_id
+						and assignments_by_id[assignment_id].work_date != assignments_by_id[from_assignment_id].work_date
 					}
 					if not to_options:
-						st.warning("No swap targets are available with a different resident.")
+						st.warning("No swap targets are available on another night with a different resident.")
 					else:
 						to_label = st.selectbox("To assignment", list(to_options.keys()), key="swap_to_assignment")
 						to_assignment_id = to_options[to_label]

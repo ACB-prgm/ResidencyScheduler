@@ -150,7 +150,8 @@ Soft objective weights:
 - Previous 3 calendar months discourage repeating surplus total shifts or surplus shifts in the same day category for the same resident.
 - Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category where feasible.
 - Equal-cost leftover assignments use fresh random tie-breaking on each generate run.
-- Prefer-off violation: 100
+- Soft time-off violation: 100
+- Monthly minimum shortfall: 25,000 per shift below the target
 - Prefer-work miss: 10
 - Back-to-back shift: 40
 - Soft weekday-count and adjacent-pair deviation: 60

@@ -874,7 +874,7 @@ def evaluate_assignment_preference_impacts(
 		return pd.DataFrame(columns=columns)
 
 	preferences = expanded_requests[
-		expanded_requests["request_type"].astype(str).str.lower().isin(RECURRING_PREFERENCE_TYPES)
+		expanded_requests["request_type"].astype(str).str.lower().isin(HARD_OFF_REQUEST_TYPES | HARD_WORK_REQUEST_TYPES)
 	].copy()
 	if preferences.empty:
 		return pd.DataFrame(columns=columns)
@@ -882,13 +882,13 @@ def evaluate_assignment_preference_impacts(
 	impacts: list[pd.DataFrame] = []
 	for change in changes:
 		action = str(change["action"]).strip().lower()
-		violated_type = "prefer_off" if action == "assign" else "prefer_work" if action == "remove" else None
-		if violated_type is None:
+		violated_types = {"assign": HARD_OFF_REQUEST_TYPES, "remove": HARD_WORK_REQUEST_TYPES}.get(action)
+		if violated_types is None:
 			raise ValueError("Preference impact action must be assign or remove.")
 		matches = preferences[
 			(preferences["resident_id"].astype(int) == int(change["resident_id"]))
 			& (preferences["work_date"].astype(str) == str(change["work_date"]))
-			& (preferences["request_type"].astype(str).str.lower() == violated_type)
+			& (preferences["request_type"].astype(str).str.lower().isin(violated_types))
 		].copy()
 		if not matches.empty:
 			matches["action"] = action
@@ -1359,12 +1359,7 @@ def update_assignment_resident(
 		if int(current["is_locked"]) == 1:
 			raise ValueError("Hard assigned shifts cannot be reassigned from the review page.")
 
-	_validate_manual_assignment(
-		int(current["period_id"]),
-		str(current["work_date"]),
-		int(resident_id),
-		exclude_assignment_id=assignment_id,
-	)
+	_validate_manual_changes(int(current["period_id"]), {int(assignment_id): int(resident_id)})
 
 	with get_connection() as conn:
 		conn.execute(
@@ -1413,17 +1408,12 @@ def swap_assignment_residents(
 	if int(first["resident_id"]) == int(second["resident_id"]):
 		raise ValueError("Select assignments with different residents to swap.")
 
-	_validate_manual_assignment(
+	if first["work_date"] == second["work_date"]:
+		raise ValueError("Select assignments on different nights to swap.")
+
+	_validate_manual_changes(
 		int(first["period_id"]),
-		str(second["work_date"]),
-		int(first["resident_id"]),
-		exclude_assignment_ids=[int(first["id"]), int(second["id"])],
-	)
-	_validate_manual_assignment(
-		int(first["period_id"]),
-		str(first["work_date"]),
-		int(second["resident_id"]),
-		exclude_assignment_ids=[int(first["id"]), int(second["id"])],
+		{int(first["id"]): int(second["resident_id"]), int(second["id"]): int(first["resident_id"])},
 	)
 
 	with get_connection() as conn:
@@ -1636,7 +1626,7 @@ def get_preference_violations(period_id: int) -> pd.DataFrame:
 		on=["resident_id", "work_date"],
 		suffixes=("_assignment", "_request"),
 	)
-	violations = violations[violations["request_type"].str.lower() == "prefer_off"]
+	violations = violations[violations["request_type"].str.lower().isin(HARD_OFF_REQUEST_TYPES)]
 	return violations[["work_date", "resident_name_assignment", "request_type", "priority", "reason"]].rename(
 		columns={"resident_name_assignment": "resident_name"}
 	)
@@ -1740,67 +1730,79 @@ def _previous_month(month_start: date) -> date:
 	return date(month_start.year, month_start.month - 1, 1)
 
 
-def _validate_manual_assignment(
-	period_id: int,
-	work_date: str,
-	resident_id: int,
-	exclude_assignment_id: int | None = None,
-	exclude_assignment_ids: list[int] | None = None,
-) -> None:
-	excluded_ids = set(exclude_assignment_ids or [])
-	if exclude_assignment_id is not None:
-		excluded_ids.add(int(exclude_assignment_id))
+def weekday_rule_groups(rule, dates: list[date]) -> list[list[tuple[str, ...]]]:
+	"""Return the date groups whose completed shifts count toward a weekday rule."""
+	first = [(day.isoformat(),) for day in dates if day.weekday() == int(rule.weekday)]
+	if rule.rule_type != "weekday_pair_count":
+		return [first]
+	second = [(day.isoformat(),) for day in dates if day.weekday() == int(rule.paired_weekday)]
+	date_set = set(dates)
+	pairs = []
+	for day in dates:
+		next_day = day + timedelta(days=1)
+		if day.weekday() == int(rule.weekday) and next_day in date_set and next_day.weekday() == int(rule.paired_weekday):
+			pairs.append((day.isoformat(), next_day.isoformat()))
+	return [pairs, first, second]
 
-	valid_dates = set(period_dates(period_id))
-	if work_date not in valid_dates:
-		raise ValueError("Assignment date is outside the selected month.")
-	if resident_id not in set(get_residents(active_only=True)["id"].astype(int).tolist()):
+
+def hard_request_groups(requests: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+	hard = requests[requests["priority"].str.lower() == "hard"]
+	types = hard["request_type"].str.lower()
+	return hard[types.isin(HARD_WORK_REQUEST_TYPES)], hard[types.isin(HARD_OFF_REQUEST_TYPES)]
+
+
+def explicit_hard_rule_dates(rules: pd.DataFrame, hard_work: pd.DataFrame, dates: list[date]) -> dict[int, set[str]]:
+	allowed: dict[int, set[str]] = {}
+	for row in hard_work.itertuples():
+		allowed.setdefault(int(row.resident_id), set()).add(str(row.work_date))
+	for row in rules.itertuples():
+		if row.priority != "hard" or row.rule_type not in {"weekday_count", "weekday_pair_count"} or int(row.target_count) <= 0:
+			continue
+		if row.rule_type == "weekday_pair_count" and pd.isna(row.paired_weekday):
+			continue
+		groups = weekday_rule_groups(row, dates)
+		allowed.setdefault(int(row.resident_id), set()).update(day for group in groups[0] for day in group)
+	return allowed
+
+
+def _validate_manual_changes(period_id: int, replacements: dict[int, int]) -> None:
+	assignments = get_assignments(period_id)
+	changed = assignments[assignments["id"].isin(replacements)]
+	affected = set(changed["resident_id"]) | set(replacements.values())
+	active = get_residents(active_only=True).set_index("id")
+	if not set(replacements.values()).issubset(active.index):
 		raise ValueError("Selected resident is not active.")
 
-	requests = get_expanded_schedule_requests(period_id)
-	if not requests.empty:
-		hard_unavailable = requests[
-			(requests["resident_id"].astype(int) == int(resident_id))
-			& (requests["work_date"].astype(str) == str(work_date))
-			& (requests["priority"].str.lower() == "hard")
-			& (requests["request_type"].str.lower().isin(HARD_UNAVAILABLE_TYPES | {"prefer_off"}))
-		]
-		if not hard_unavailable.empty:
-			raise ValueError("Selected resident is hard unavailable on that date.")
+	keys = set(period_dates(period_id))
+	dates = [date.fromisoformat(key) for key in sorted(keys)]
+	hard_work, hard_off = hard_request_groups(get_expanded_schedule_requests(period_id))
+	rules = get_schedule_rules(period_id)
+	rules = rules[rules["resident_id"].isin(active.index) & rules["priority"].eq("hard")]
+	away_dates = explicit_hard_rule_dates(rules, hard_work, dates)
+	assignments["resident_id"] = [replacements.get(row.id, row.resident_id) for row in assignments.itertuples()]
 
-	with get_connection() as conn:
-		params: list[object] = [period_id, work_date, resident_id]
-		exclude = ""
-		if excluded_ids:
-			placeholders = ",".join("?" for _ in excluded_ids)
-			exclude = f"AND id NOT IN ({placeholders})"
-			params.extend(sorted(excluded_ids))
-		duplicate = conn.execute(
-			f"""
-			SELECT id FROM assignments
-			WHERE period_id = ? AND work_date = ? AND resident_id = ?
-			{exclude}
-			""",
-			tuple(params),
-		).fetchone()
-		if duplicate is not None:
+	for resident_id in affected:
+		shifts = assignments.loc[assignments["resident_id"] == resident_id, "work_date"].astype(str)
+		assigned = set(shifts)
+		if not assigned.issubset(keys):
+			raise ValueError("Assignment date is outside the selected month.")
+		if len(assigned) != len(shifts):
 			raise ValueError("Selected resident is already assigned on that date.")
+		if resident_id not in active.index:
+			continue
+		limit = active.loc[resident_id, "max_shifts"]
+		if pd.notna(limit) and len(assigned) > int(limit):
+			raise ValueError("Selected resident would exceed their configured max monthly shifts.")
+		if assigned.intersection(hard_off.loc[hard_off["resident_id"] == resident_id, "work_date"]):
+			raise ValueError("Selected resident is hard unavailable on an assigned date.")
+		if not set(hard_work.loc[hard_work["resident_id"] == resident_id, "work_date"]).issubset(assigned):
+			raise ValueError("This edit would remove a required assignment.")
 
-		resident = conn.execute("SELECT max_shifts FROM residents WHERE id = ?", (resident_id,)).fetchone()
-		if resident is not None and resident["max_shifts"] is not None:
-			count_params: list[object] = [period_id, resident_id]
-			exclude_count = ""
-			if excluded_ids:
-				placeholders = ",".join("?" for _ in excluded_ids)
-				exclude_count = f"AND id NOT IN ({placeholders})"
-				count_params.extend(sorted(excluded_ids))
-			current_total = conn.execute(
-				f"""
-				SELECT COUNT(*) FROM assignments
-				WHERE period_id = ? AND resident_id = ?
-				{exclude_count}
-				""",
-				tuple(count_params),
-			).fetchone()[0]
-			if int(current_total) + 1 > int(resident["max_shifts"]):
-				raise ValueError("Selected resident would exceed their configured max monthly shifts.")
+		for rule in rules[rules["resident_id"] == resident_id].itertuples():
+			if rule.rule_type == "away_rotation":
+				if not assigned.issubset(away_dates.get(resident_id, set())):
+					raise ValueError("This edit would violate a hard away rotation.")
+				continue
+			for group in weekday_rule_groups(rule, dates):
+				if sum(assigned.issuperset(shift_dates) for shift_dates in group) != int(rule.target_count):
+					raise ValueError("This edit would violate a hard weekday scheduling rule.")

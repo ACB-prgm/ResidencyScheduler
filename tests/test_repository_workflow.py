@@ -1024,3 +1024,41 @@ def test_stale_roster_save_preserves_a_new_resident(isolated_db):
 		save_residents(original.assign(name="Ada Updated"), original=original)
 
 	assert get_residents(active_only=True)["name"].tolist() == ["Ada", "Ben"]
+
+
+def test_manual_edit_checks_hard_rules_for_both_residents(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}]))
+	period_id = get_or_create_schedule_period(2026, 9)
+	save_assignments(period_id, [
+		{"work_date": "2026-09-04", "resident_id": 1},
+		{"work_date": "2026-09-05", "resident_id": 1},
+		{"work_date": "2026-09-06", "resident_id": 2},
+	])
+	create_schedule_rule(period_id, 1, "weekday_pair_count", 4, 5, 1)
+	create_schedule_rule(period_id, 2, "away_rotation")
+	create_schedule_request(2, "2026-09-06", "2026-09-06", "assign", "hard")
+	first, _, last = get_assignments(period_id)["id"].tolist()
+
+	with pytest.raises(ValueError, match="hard weekday"):
+		update_assignment_resident(first, 2)
+	with pytest.raises(ValueError, match="required assignment"):
+		update_assignment_resident(last, 1)
+	assert get_assignments(period_id)["resident_id"].tolist() == [1, 1, 2]
+
+
+def test_swap_validates_away_rotation_and_rejects_same_night(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}, {"name": "Cam"}]))
+	period_id = get_or_create_schedule_period(2026, 9, required_count=2)
+	save_assignments(period_id, [
+		{"work_date": "2026-09-04", "resident_id": 1},
+		{"work_date": "2026-09-04", "resident_id": 2},
+		{"work_date": "2026-09-05", "resident_id": 3},
+	])
+	create_schedule_rule(period_id, 1, "away_rotation")
+	first, second, third = get_assignments(period_id)["id"].tolist()
+
+	with pytest.raises(ValueError, match="different nights"):
+		swap_assignment_residents(first, second)
+	with pytest.raises(ValueError, match="hard away rotation"):
+		swap_assignment_residents(first, third)
+	assert get_assignments(period_id)["resident_id"].tolist() == [1, 2, 3]
