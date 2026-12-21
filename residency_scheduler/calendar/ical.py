@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-from io import BytesIO
 from datetime import datetime, time, timedelta, timezone
-from zipfile import ZIP_DEFLATED, ZipFile
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -75,21 +73,6 @@ def build_ical_calendar(assignments: pd.DataFrame, time_zone: str = DEFAULT_TIME
 
 	lines.append("END:VCALENDAR")
 	return "\r\n".join(_fold_line(line) for line in lines).encode("utf-8") + b"\r\n"
-
-
-def build_pgy_ical_zip(assignments: pd.DataFrame, year: int, month: int, time_zone: str = DEFAULT_TIME_ZONE) -> bytes:
-	"""Deprecated: retained for compatibility with older PGY-grouped export tests."""
-	buffer = BytesIO()
-	with ZipFile(buffer, "w", compression=ZIP_DEFLATED) as archive:
-		pgy_levels = [] if assignments.empty else sorted(assignments["resident_pgy"].dropna().astype(int).unique().tolist())
-		for pgy_level in pgy_levels:
-			group = assignments[assignments["resident_pgy"].astype(int) == pgy_level]
-			calendar_name = f"{int(year)}-{int(month):02d}-PGY{pgy_level}"
-			archive.writestr(
-				f"{calendar_name}.ics",
-				build_ical_calendar(group, time_zone=time_zone, calendar_name=calendar_name),
-			)
-	return buffer.getvalue()
 
 
 def _format_utc(value: datetime) -> str:

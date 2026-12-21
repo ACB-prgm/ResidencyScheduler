@@ -1081,7 +1081,7 @@ def get_assignments(period_id: int) -> pd.DataFrame:
 				WHEN CAST(ROUND(r.weight) AS INTEGER) > 5 THEN 5
 				ELSE CAST(ROUND(r.weight) AS INTEGER)
 			END AS resident_pgy,
-			a.source, a.is_locked, a.google_event_id
+			a.source, a.is_locked
 		FROM assignments a
 		JOIN residents r ON r.id = a.resident_id
 		WHERE a.period_id = ?
@@ -1447,30 +1447,6 @@ def swap_assignment_residents(
 			)
 
 
-def update_assignment_google_event_id(assignment_id: int, google_event_id: str) -> None:
-	with get_connection() as conn:
-		conn.execute(
-			"""
-			UPDATE assignments
-			SET google_event_id = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE id = ?
-			""",
-			(google_event_id, assignment_id),
-		)
-
-
-def clear_assignment_google_event_ids(period_id: int) -> None:
-	with get_connection() as conn:
-		conn.execute(
-			"""
-			UPDATE assignments
-			SET google_event_id = NULL, updated_at = CURRENT_TIMESTAMP
-			WHERE period_id = ?
-			""",
-			(period_id,),
-		)
-
-
 def get_schedule_runs(period_id: int, limit: int | None = None) -> pd.DataFrame:
 	limit_clause = ""
 	params: list[object] = [period_id]
@@ -1558,7 +1534,7 @@ def get_workload_summary_for_scope(period_id: int, scope: str) -> pd.DataFrame:
 				WHEN CAST(ROUND(r.weight) AS INTEGER) > 5 THEN 5
 				ELSE CAST(ROUND(r.weight) AS INTEGER)
 			END AS resident_pgy,
-			a.source, a.is_locked, a.google_event_id
+			a.source, a.is_locked
 		FROM assignments a
 		JOIN residents r ON r.id = a.resident_id
 		WHERE a.work_date >= ? AND a.work_date <= ?

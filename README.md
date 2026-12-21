@@ -163,7 +163,7 @@ The solver validates common infeasible inputs before solving and records each ru
 The Generate Schedule page provides a downloadable call-schedule `.ics` file and a Google Calendar publish workflow.
 
 - ICS exports use stable assignment-based UIDs and calendar names such as `2026-08-call-schedule`.
-- Google Calendar publishing wipes prior Residency Scheduler events for the selected month/calendar, then inserts the current assignments.
+- Google Calendar publishing checks coverage, writes the current assignments, then removes superseded scheduler events for the selected month and calendar. Retry an interrupted publish to finish without duplicating successful writes.
 - Published Google events include private extended properties identifying the app, schedule month, period ID, and assignment ID.
 
 See `.env.example` for optional local configuration.

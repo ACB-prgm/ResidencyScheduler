@@ -206,6 +206,10 @@ def get_connection():
 @contextmanager
 def scheduling_transaction():
 	"""Keep the schedule stable for a short read or compare-and-write transaction."""
+	active = _SCHEDULING_CONNECTION.get()
+	if active is not None:
+		yield active
+		return
 	with get_connection() as conn:
 		if conn.dialect == "sqlite":
 			conn.execute("BEGIN IMMEDIATE")

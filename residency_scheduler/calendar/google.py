@@ -1,25 +1,26 @@
 from __future__ import annotations
 
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from hashlib import sha256
+import json
 from typing import Any
-from zoneinfo import ZoneInfo
+from uuid import uuid4
 
 import pandas as pd
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 
 from residency_scheduler import auth
-from residency_scheduler.repository import (
-	clear_assignment_google_event_ids,
-	get_assignments,
-	get_period,
-	update_assignment_google_event_id,
-)
+from residency_scheduler.db import get_connection, get_engine, scheduling_transaction
+from residency_scheduler.repository import get_app_state, get_assignments, get_period, period_dates, set_app_state
 
 DEFAULT_TIME_ZONE = "America/Los_Angeles"
-APP_EXTENDED_PROPERTY = "rs_app=residency_scheduler"
+APP_NAME = "residency_scheduler"
 
 
 @dataclass(frozen=True)
@@ -67,28 +68,60 @@ def list_writable_calendars(auth_session: dict[str, Any], service=None) -> list[
 			return calendars
 
 
+@contextmanager
+def _calendar_operation(calendar_id: str, period_id: int):
+	key = f"calendar_event_generation:{period_id}:{calendar_id}"
+	if get_engine().dialect.name == "sqlite":
+		# shortcut: one writer during a Calendar action on local SQLite, use Postgres for parallel scheduling
+		with scheduling_transaction():
+			yield key
+	else:
+		with get_connection() as conn:
+			locked = conn.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))", (key,)).fetchone()[0]
+			if not locked:
+				raise ValueError("Another Calendar action is running for this month and calendar.")
+			yield key
+
+
 def publish_period_to_calendar(
 	period_id: int,
 	calendar_id: str,
 	auth_session: dict[str, Any],
 	service=None,
 	time_zone: str = DEFAULT_TIME_ZONE,
-	existing_event_ids: list[str] | None = None,
+	*,
+	confirm_replace: bool = True,
 ) -> PublishResult:
-	period = get_period(period_id)
-	assignments = get_assignments(period_id)
-	if assignments.empty:
-		raise ValueError("Generate assignments before publishing to Google Calendar.")
-
+	if not auth.is_administrator(auth_session):
+		raise PermissionError("Only the administrator can change Google Calendar schedules.")
 	service = service or get_calendar_service(auth_session)
-	if existing_event_ids is None:
-		existing_event_ids = find_existing_period_events(period_id, calendar_id, auth_session, service=service, time_zone=time_zone)
-	deleted_count = _delete_events(service, calendar_id, existing_event_ids)
-	clear_assignment_google_event_ids(period_id)
+	with _calendar_operation(calendar_id, period_id) as generation_key:
+		with scheduling_transaction():
+			period = get_period(period_id)
+			assignments = get_assignments(period_id)
+			required = dict.fromkeys(period_dates(period_id), int(period["required_count"]))
+			if Counter(assignments["work_date"]) != required:
+				raise ValueError("Regenerate the schedule before publishing. Each night must have the required staffing.")
 
-	inserted_count = _insert_assignment_events(service, calendar_id, dict(period), assignments, time_zone=time_zone)
+		generation = get_app_state(generation_key) or ""
+		existing = _list_existing_period_events(service, calendar_id, period)
+		desired = {}
+		for assignment in assignments.sort_values(["work_date", "id"]).itertuples():
+			event = build_assignment_event(period, assignment, time_zone=time_zone)
+			identity = json.dumps([calendar_id, generation, event], sort_keys=True)
+			event_id = "rs" + sha256(identity.encode("utf-8")).hexdigest()
+			desired[event_id] = event
 
-	return PublishResult(deleted_count=deleted_count, inserted_count=inserted_count, calendar_id=calendar_id)
+		obsolete = sorted(existing.keys() - desired.keys())
+		if obsolete and not confirm_replace:
+			raise ValueError("Calendar events changed. Review the current events and confirm replacement.")
+
+		added = _write_assignment_events(service, calendar_id, desired, existing)
+		with scheduling_transaction():
+			if get_period(period_id)["required_count"] != period["required_count"] or not get_assignments(period_id).equals(assignments):
+				raise RuntimeError("The local schedule changed during publishing. Publish the latest schedule to finish Calendar cleanup.")
+		deleted = _delete_events(service, calendar_id, obsolete)
+		return PublishResult(deleted_count=deleted, inserted_count=added, calendar_id=calendar_id)
 
 
 def wipe_period_from_calendar(
@@ -97,14 +130,16 @@ def wipe_period_from_calendar(
 	auth_session: dict[str, Any],
 	service=None,
 	time_zone: str = DEFAULT_TIME_ZONE,
-	existing_event_ids: list[str] | None = None,
 ) -> PublishResult:
+	if not auth.is_administrator(auth_session):
+		raise PermissionError("Only the administrator can change Google Calendar schedules.")
 	service = service or get_calendar_service(auth_session)
-	if existing_event_ids is None:
-		existing_event_ids = find_existing_period_events(period_id, calendar_id, auth_session, service=service, time_zone=time_zone)
-	deleted_count = _delete_events(service, calendar_id, existing_event_ids)
-	clear_assignment_google_event_ids(period_id)
-	return PublishResult(deleted_count=deleted_count, inserted_count=0, calendar_id=calendar_id)
+	with _calendar_operation(calendar_id, period_id) as generation_key:
+		existing = _list_existing_period_events(service, calendar_id, get_period(period_id))
+		deleted = _delete_events(service, calendar_id, list(existing))
+		# A later publish needs new IDs because Google can retain deleted event IDs.
+		set_app_state(generation_key, uuid4().hex)
+		return PublishResult(deleted_count=deleted, inserted_count=0, calendar_id=calendar_id)
 
 
 def find_existing_period_events(
@@ -114,9 +149,8 @@ def find_existing_period_events(
 	service=None,
 	time_zone: str = DEFAULT_TIME_ZONE,
 ) -> list[str]:
-	period = get_period(period_id)
 	service = service or get_calendar_service(auth_session)
-	return _list_existing_period_event_ids(service, calendar_id, period, time_zone=time_zone)
+	return list(_list_existing_period_events(service, calendar_id, get_period(period_id)))
 
 
 def build_assignment_event(period: dict[str, Any], assignment, time_zone: str = DEFAULT_TIME_ZONE) -> dict[str, Any]:
@@ -138,7 +172,7 @@ def build_assignment_event(period: dict[str, Any], assignment, time_zone: str = 
 		"end": {"date": end_date.isoformat()},
 		"extendedProperties": {
 			"private": {
-				"rs_app": "residency_scheduler",
+				"rs_app": APP_NAME,
 				"rs_period_id": str(int(period["id"])),
 				"rs_year_month": year_month,
 				"rs_assignment_id": assignment_id,
@@ -151,111 +185,103 @@ def build_assignment_event(period: dict[str, Any], assignment, time_zone: str = 
 	return event
 
 
-def _list_existing_period_event_ids(service, calendar_id: str, period: dict[str, Any], time_zone: str = DEFAULT_TIME_ZONE) -> list[str]:
-	time_min, time_max = _month_bounds(period, time_zone=time_zone)
-	private_properties = [
-		APP_EXTENDED_PROPERTY,
-		f"rs_period_id={int(period['id'])}",
-		f"rs_year_month={int(period['year'])}-{int(period['month']):02d}",
-	]
-	event_ids: list[str] = []
+def _list_existing_period_events(service, calendar_id: str, period: dict[str, Any]) -> dict[str, dict]:
+	year_month = f"{int(period['year'])}-{int(period['month']):02d}"
+	events = {}
 	page_token = None
 	while True:
-		response = (
-			service.events()
-			.list(
-				calendarId=calendar_id,
-				timeMin=time_min,
-				timeMax=time_max,
-				singleEvents=True,
-				privateExtendedProperty=private_properties,
-				pageToken=page_token,
-				fields="items(id),nextPageToken",
-			)
-			.execute()
-		)
+		response = service.events().list(
+			calendarId=calendar_id,
+			privateExtendedProperty=[f"rs_year_month={year_month}"],
+			pageToken=page_token,
+			fields="items(id,status,summary,description,start,end,attendees(email),extendedProperties),nextPageToken",
+		).execute()
 		for event in response.get("items", []):
-			event_id = event.get("id")
-			if event_id:
-				event_ids.append(str(event_id))
+			properties = event.get("extendedProperties", {}).get("private", {})
+			if (
+				event.get("id") and event.get("status") != "cancelled"
+				and properties.get("rs_app") == APP_NAME
+				and properties.get("rs_period_id") == str(period["id"])
+				and properties.get("rs_year_month") == year_month
+			):
+				events[event["id"]] = event
 		page_token = response.get("nextPageToken")
 		if not page_token:
-			return event_ids
+			return events
+
+
+def _execute_event_requests(service, requests: dict) -> dict:
+	results = {}
+	if not requests:
+		return results
+	if hasattr(service, "new_batch_http_request"):
+		def callback(request_id, response, error):
+			results[request_id] = (response, error)
+
+		batch = service.new_batch_http_request(callback=callback)
+		for event_id, request in requests.items():
+			batch.add(request, request_id=event_id)
+		batch.execute()
+	else:
+		for event_id, request in requests.items():
+			try:
+				results[event_id] = (request.execute(), None)
+			except Exception as exc:
+				results[event_id] = (None, exc)
+	return results
 
 
 def _delete_events(service, calendar_id: str, event_ids: list[str]) -> int:
-	if not event_ids:
-		return 0
-	if hasattr(service, "new_batch_http_request"):
-		errors: list[Exception] = []
-
-		def callback(_request_id, _response, exception):
-			if exception is not None:
-				errors.append(exception)
-
-		batch = service.new_batch_http_request(callback=callback)
-		for event_id in event_ids:
-			batch.add(service.events().delete(calendarId=calendar_id, eventId=event_id), request_id=f"delete-{event_id}")
-		batch.execute()
-		if errors:
-			raise RuntimeError(f"Google Calendar delete batch failed: {errors[0]}")
-		return len(event_ids)
-
+	requests = {event_id: service.events().delete(calendarId=calendar_id, eventId=event_id) for event_id in event_ids}
+	results = _execute_event_requests(service, requests)
 	for event_id in event_ids:
-		service.events().delete(calendarId=calendar_id, eventId=event_id).execute()
+		if event_id not in results:
+			raise RuntimeError(f"Calendar did not confirm deletion of event {event_id}. Retry the action.")
+		_, error = results[event_id]
+		if error is not None and not (isinstance(error, HttpError) and error.resp.status == 410):
+			raise RuntimeError(f"Calendar cleanup was incomplete. Retry the action. {error}") from error
 	return len(event_ids)
 
 
-def _insert_assignment_events(service, calendar_id: str, period: dict[str, Any], assignments: pd.DataFrame, time_zone: str) -> int:
-	assignment_rows = list(assignments.sort_values(["work_date", "resident_name"]).itertuples())
-	if not assignment_rows:
-		return 0
-	if hasattr(service, "new_batch_http_request"):
-		created_event_ids: dict[int, str] = {}
-		errors: list[Exception] = []
-
-		def callback(request_id, response, exception):
-			if exception is not None:
-				errors.append(exception)
-				return
-			assignment_id = int(str(request_id).removeprefix("insert-"))
-			event_id = str((response or {}).get("id") or "")
-			if event_id:
-				created_event_ids[assignment_id] = event_id
-
-		batch = service.new_batch_http_request(callback=callback)
-		for assignment in assignment_rows:
-			event = build_assignment_event(period, assignment, time_zone=time_zone)
-			batch.add(
-				service.events().insert(calendarId=calendar_id, body=event, sendUpdates="all"),
-				request_id=f"insert-{int(assignment.id)}",
-			)
-		batch.execute()
-		if errors:
-			raise RuntimeError(f"Google Calendar insert batch failed: {errors[0]}")
-		for assignment_id, event_id in created_event_ids.items():
-			update_assignment_google_event_id(assignment_id, event_id)
-		return len(assignment_rows)
-
-	for assignment in assignment_rows:
-		event = build_assignment_event(period, assignment, time_zone=time_zone)
-		created = service.events().insert(calendarId=calendar_id, body=event, sendUpdates="all").execute()
-		event_id = str(created.get("id") or "")
-		if event_id:
-			update_assignment_google_event_id(int(assignment.id), event_id)
-	return len(assignment_rows)
+def _matches_event(actual: dict, desired: dict) -> bool:
+	return (
+		actual.get("status") != "cancelled"
+		and all(actual.get(key) == desired[key] for key in ("summary", "description"))
+		and all(actual.get(key, {}).get("date") == desired[key]["date"] for key in ("start", "end"))
+		and {entry["email"].casefold() for entry in actual.get("attendees", []) if entry.get("email")}
+		== {entry["email"].casefold() for entry in desired.get("attendees", [])}
+		and actual.get("extendedProperties", {}).get("private") == desired["extendedProperties"]["private"]
+	)
 
 
-def _month_bounds(period: dict[str, Any], time_zone: str = DEFAULT_TIME_ZONE) -> tuple[str, str]:
-	tz = ZoneInfo(time_zone)
-	year = int(period["year"])
-	month = int(period["month"])
-	start = datetime(year, month, 1, tzinfo=tz)
-	if month == 12:
-		end = datetime(year + 1, 1, 1, tzinfo=tz)
-	else:
-		end = datetime(year, month + 1, 1, tzinfo=tz)
-	return start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat()
+def _write_assignment_events(service, calendar_id: str, desired: dict, existing: dict) -> int:
+	events = service.events()
+	requests = {}
+	for event_id, event in desired.items():
+		if event_id not in existing:
+			requests[event_id] = events.insert(calendarId=calendar_id, body={**event, "id": event_id}, sendUpdates="all")
+		elif not _matches_event(existing[event_id], event):
+			body = {**event, "attendees": event.get("attendees", [])}
+			requests[event_id] = events.patch(calendarId=calendar_id, eventId=event_id, body=body, sendUpdates="all")
+
+	results = _execute_event_requests(service, requests)
+	for event_id in requests:
+		response, error = results.get(event_id, (None, None))
+		if isinstance(error, HttpError) and error.resp.status == 409 and event_id not in existing:
+			try:
+				response = events.get(calendarId=calendar_id, eventId=event_id).execute()
+				if _matches_event(response, desired[event_id]):
+					error = None
+				elif response.get("status") == "cancelled":
+					body = {**desired[event_id], "status": "confirmed"}
+					response = events.patch(calendarId=calendar_id, eventId=event_id, body=body, sendUpdates="all").execute()
+					error = None
+			except HttpError as exc:
+				error = exc
+		if error is not None or not response or response.get("id") != event_id:
+			detail = f" {error}" if error else ""
+			raise RuntimeError(f"Calendar did not confirm all replacement events. Retry publishing.{detail}") from error
+	return sum(event_id not in existing for event_id in requests)
 
 
 def _credentials_from_auth_session(auth_session: dict[str, Any]) -> Credentials:
