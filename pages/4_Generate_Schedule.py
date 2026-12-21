@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 from streamlit_calendar import calendar
 
-from residency_scheduler.auth import require_page_auth
+from residency_scheduler.auth import is_administrator, require_page_auth
 from residency_scheduler.calendar.google import (
 	find_existing_period_events,
 	has_calendar_scopes,
@@ -135,6 +135,7 @@ def _clear_google_calendar_caches() -> None:
 
 
 auth_session = require_page_auth()
+can_manage_schedule = is_administrator(auth_session)
 
 period_id = render_page_header(
 	"Generate Schedule",
@@ -170,43 +171,44 @@ render_user_guide(
 month_context = get_cached_month_context(period_id)
 period = month_context["period"]
 assignments = month_context["assignments"]
-max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5)
+if can_manage_schedule:
+	max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5)
 
-if st.button("Run scheduler", type="primary"):
-	with st.spinner("Generating schedule..."):
-		result = solve_period(period_id, max_time_seconds=max_time)
+	if st.button("Run scheduler", type="primary"):
+		with st.spinner("Generating schedule..."):
+			result = solve_period(period_id, max_time_seconds=max_time)
 
-	if result.assignments:
-		flash_success(f"Schedule generated. Solver status: {result.status}.")
-	else:
-		flash_error(f"Solver status: {result.status}.")
+		if result.assignments:
+			flash_success(f"Schedule generated. Solver status: {result.status}.")
+		else:
+			flash_error(f"Solver status: {result.status}.")
 
-	for warning in result.warnings:
-		flash_warning(warning)
-	clear_month_data_cache()
-	st.rerun()
+		for warning in result.warnings:
+			flash_warning(warning)
+		clear_month_data_cache()
+		st.rerun()
 
-with st.expander("Wipe current schedule"):
-	if assignments.empty:
-		st.info("No local assignments exist for the selected month.")
-	else:
-		month_label = f"{int(period['year'])}-{int(period['month']):02d}"
-		st.warning(
-			f"This permanently deletes {len(assignments)} local assignment(s) for {month_label}, including manual edits. "
-			"It does not delete Google Calendar events, availability/preferences, scheduling rules, hard assign requests, "
-			"or solver run history. Wipe published Google Calendar events first when needed."
-		)
-		confirmation_key = f"confirm_local_schedule_wipe_{period_id}"
-		confirmed = st.checkbox(
-			"I understand that the selected month's local assignments will be permanently deleted.",
-			key=confirmation_key,
-		)
-		if st.button("Delete local schedule", disabled=not confirmed):
-			deleted_count = delete_schedule_assignments(int(period_id))
-			st.session_state.pop(confirmation_key, None)
-			clear_month_data_cache()
-			flash_success(f"Deleted {deleted_count} local assignment(s) for {month_label}.")
-			st.rerun()
+	with st.expander("Wipe current schedule"):
+		if assignments.empty:
+			st.info("No local assignments exist for the selected month.")
+		else:
+			month_label = f"{int(period['year'])}-{int(period['month']):02d}"
+			st.warning(
+				f"This permanently deletes {len(assignments)} local assignment(s) for {month_label}, including manual edits. "
+				"It does not delete Google Calendar events, availability/preferences, scheduling rules, hard assign requests, "
+				"or solver run history. Wipe published Google Calendar events first when needed."
+			)
+			confirmation_key = f"confirm_local_schedule_wipe_{period_id}"
+			confirmed = st.checkbox(
+				"I understand that the selected month's local assignments will be permanently deleted.",
+				key=confirmation_key,
+			)
+			if st.button("Delete local schedule", disabled=not confirmed):
+				deleted_count = delete_schedule_assignments(int(period_id))
+				st.session_state.pop(confirmation_key, None)
+				clear_month_data_cache()
+				flash_success(f"Deleted {deleted_count} local assignment(s) for {month_label}.")
+				st.rerun()
 
 if not assignments.empty:
 	st.markdown("### Calendar")
@@ -240,7 +242,8 @@ if not assignments.empty:
 	metric_cols = st.columns(3)
 	metric_cols[0].metric("Total shifts", int(summary["total_shifts"].sum()) if not summary.empty else 0)
 	metric_cols[1].metric("Workload points", f"{summary['workload_points'].sum():.1f}" if not summary.empty else "0.0")
-	metric_cols[2].metric("Violations", len(month_context["preference_violations"]))
+	if can_manage_schedule:
+		metric_cols[2].metric("Violations", len(month_context["preference_violations"]))
 	display_summary = summary.rename(
 		columns={
 			"resident_name": "Resident",
@@ -262,275 +265,277 @@ if not assignments.empty:
 		key=f"workload_summary_{period_id}_{workload_range.lower()}",
 	)
 
-	st.markdown("### Preference violations")
-	violations = month_context["preference_violations"]
-	if violations.empty:
-		st.success("No prefer-off violations in the current schedule.")
-	else:
-		display_violations = violations.rename(columns={"reason": "Description"})
-		st.dataframe(display_violations, width="stretch", hide_index=True)
-
-	with st.expander("Edit Assignment"):
-		residents = get_cached_residents(active_only=True)
-		editable_assignments = assignments[assignments["is_locked"].astype(int) == 0]
-		if residents.empty or editable_assignments.empty:
-			st.info("No unlocked assignments are available for manual edits.")
+	if can_manage_schedule:
+		st.markdown("### Preference violations")
+		violations = month_context["preference_violations"]
+		if violations.empty:
+			st.success("No prefer-off violations in the current schedule.")
 		else:
-			expanded_requests = get_cached_expanded_schedule_requests(period_id)
-			assignment_options = {
-				f"{row.work_date} · {row.resident_name}": int(row.id)
-				for row in editable_assignments.itertuples()
-			}
-			assignments_by_id = {int(row.id): row for row in editable_assignments.itertuples()}
-			resident_options = get_cached_resident_options(active_only=True)
-			mode = st.radio("Edit mode", ["Swap", "Reassign"], horizontal=True, index=0)
-			make_locked = st.checkbox("Create hard assign request from this edit")
-			lock_reason = st.text_input("Description", value="Manual review edit")
+			display_violations = violations.rename(columns={"reason": "Description"})
+			st.dataframe(display_violations, width="stretch", hide_index=True)
 
-			if mode == "Reassign":
-				assignment_label = st.selectbox("Assignment", list(assignment_options.keys()), key="reassign_assignment")
-				assignment_id = assignment_options[assignment_label]
-				current_resident_id = int(assignments_by_id[assignment_id].resident_id)
-				filtered_resident_options = {
-					label: resident_id
-					for label, resident_id in resident_options.items()
-					if int(resident_id) != current_resident_id
-				}
-				if not filtered_resident_options:
-					st.warning("No alternate active resident is available for reassignment.")
-				else:
-					resident_label = st.selectbox("New resident", list(filtered_resident_options.keys()), key="reassign_resident")
-					new_resident_id = filtered_resident_options[resident_label]
-					current_assignment = assignments_by_id[assignment_id]
-					impacts = evaluate_assignment_preference_impacts(
-						expanded_requests,
-						[
-							{
-								"resident_id": current_resident_id,
-								"work_date": str(current_assignment.work_date),
-								"action": "remove",
-							},
-							{
-								"resident_id": new_resident_id,
-								"work_date": str(current_assignment.work_date),
-								"action": "assign",
-							},
-						],
-					)
-					has_hard_conflict = _render_preference_impact_notice(impacts)
-					if st.button("Save reassignment", type="primary", disabled=has_hard_conflict):
-						try:
-							update_assignment_resident(
-								assignment_id,
-								new_resident_id,
-								make_locked=make_locked,
-								lock_reason=lock_reason,
-							)
-						except ValueError as exc:
-							st.error(str(exc))
-						else:
-							clear_month_data_cache()
-							flash_success("Reassignment saved.")
-							st.rerun()
+		with st.expander("Edit Assignment"):
+			residents = get_cached_residents(active_only=True)
+			editable_assignments = assignments[assignments["is_locked"].astype(int) == 0]
+			if residents.empty or editable_assignments.empty:
+				st.info("No unlocked assignments are available for manual edits.")
 			else:
-				from_label = st.selectbox("From assignment", list(assignment_options.keys()), key="swap_from_assignment")
-				from_assignment_id = assignment_options[from_label]
-				from_resident_id = int(assignments_by_id[from_assignment_id].resident_id)
-				to_options = {
-					label: assignment_id
-					for label, assignment_id in assignment_options.items()
-					if assignment_id != from_assignment_id
-					and int(assignments_by_id[assignment_id].resident_id) != from_resident_id
+				expanded_requests = get_cached_expanded_schedule_requests(period_id)
+				assignment_options = {
+					f"{row.work_date} · {row.resident_name}": int(row.id)
+					for row in editable_assignments.itertuples()
 				}
-				if not to_options:
-					st.warning("No swap targets are available with a different resident.")
+				assignments_by_id = {int(row.id): row for row in editable_assignments.itertuples()}
+				resident_options = get_cached_resident_options(active_only=True)
+				mode = st.radio("Edit mode", ["Swap", "Reassign"], horizontal=True, index=0)
+				make_locked = st.checkbox("Create hard assign request from this edit")
+				lock_reason = st.text_input("Description", value="Manual review edit")
+
+				if mode == "Reassign":
+					assignment_label = st.selectbox("Assignment", list(assignment_options.keys()), key="reassign_assignment")
+					assignment_id = assignment_options[assignment_label]
+					current_resident_id = int(assignments_by_id[assignment_id].resident_id)
+					filtered_resident_options = {
+						label: resident_id
+						for label, resident_id in resident_options.items()
+						if int(resident_id) != current_resident_id
+					}
+					if not filtered_resident_options:
+						st.warning("No alternate active resident is available for reassignment.")
+					else:
+						resident_label = st.selectbox("New resident", list(filtered_resident_options.keys()), key="reassign_resident")
+						new_resident_id = filtered_resident_options[resident_label]
+						current_assignment = assignments_by_id[assignment_id]
+						impacts = evaluate_assignment_preference_impacts(
+							expanded_requests,
+							[
+								{
+									"resident_id": current_resident_id,
+									"work_date": str(current_assignment.work_date),
+									"action": "remove",
+								},
+								{
+									"resident_id": new_resident_id,
+									"work_date": str(current_assignment.work_date),
+									"action": "assign",
+								},
+							],
+						)
+						has_hard_conflict = _render_preference_impact_notice(impacts)
+						if st.button("Save reassignment", type="primary", disabled=has_hard_conflict):
+							try:
+								update_assignment_resident(
+									assignment_id,
+									new_resident_id,
+									make_locked=make_locked,
+									lock_reason=lock_reason,
+								)
+							except ValueError as exc:
+								st.error(str(exc))
+							else:
+								clear_month_data_cache()
+								flash_success("Reassignment saved.")
+								st.rerun()
 				else:
-					to_label = st.selectbox("To assignment", list(to_options.keys()), key="swap_to_assignment")
-					to_assignment_id = to_options[to_label]
-					from_assignment = assignments_by_id[from_assignment_id]
-					to_assignment = assignments_by_id[to_assignment_id]
-					impacts = evaluate_assignment_preference_impacts(
-						expanded_requests,
-						[
-							{
-								"resident_id": int(from_assignment.resident_id),
-								"work_date": str(from_assignment.work_date),
-								"action": "remove",
-							},
-							{
-								"resident_id": int(to_assignment.resident_id),
-								"work_date": str(to_assignment.work_date),
-								"action": "remove",
-							},
-							{
-								"resident_id": int(to_assignment.resident_id),
-								"work_date": str(from_assignment.work_date),
-								"action": "assign",
-							},
-							{
-								"resident_id": int(from_assignment.resident_id),
-								"work_date": str(to_assignment.work_date),
-								"action": "assign",
-							},
-						],
-					)
-					has_hard_conflict = _render_preference_impact_notice(impacts)
-					if st.button("Save swap", type="primary", disabled=has_hard_conflict):
-						try:
-							swap_assignment_residents(
-								from_assignment_id,
-								to_assignment_id,
-								make_locked=make_locked,
-								lock_reason=lock_reason,
-							)
-						except ValueError as exc:
-							st.error(str(exc))
-						else:
-							clear_month_data_cache()
-							flash_success("Swap saved.")
-							st.rerun()
+					from_label = st.selectbox("From assignment", list(assignment_options.keys()), key="swap_from_assignment")
+					from_assignment_id = assignment_options[from_label]
+					from_resident_id = int(assignments_by_id[from_assignment_id].resident_id)
+					to_options = {
+						label: assignment_id
+						for label, assignment_id in assignment_options.items()
+						if assignment_id != from_assignment_id
+						and int(assignments_by_id[assignment_id].resident_id) != from_resident_id
+					}
+					if not to_options:
+						st.warning("No swap targets are available with a different resident.")
+					else:
+						to_label = st.selectbox("To assignment", list(to_options.keys()), key="swap_to_assignment")
+						to_assignment_id = to_options[to_label]
+						from_assignment = assignments_by_id[from_assignment_id]
+						to_assignment = assignments_by_id[to_assignment_id]
+						impacts = evaluate_assignment_preference_impacts(
+							expanded_requests,
+							[
+								{
+									"resident_id": int(from_assignment.resident_id),
+									"work_date": str(from_assignment.work_date),
+									"action": "remove",
+								},
+								{
+									"resident_id": int(to_assignment.resident_id),
+									"work_date": str(to_assignment.work_date),
+									"action": "remove",
+								},
+								{
+									"resident_id": int(to_assignment.resident_id),
+									"work_date": str(from_assignment.work_date),
+									"action": "assign",
+								},
+								{
+									"resident_id": int(from_assignment.resident_id),
+									"work_date": str(to_assignment.work_date),
+									"action": "assign",
+								},
+							],
+						)
+						has_hard_conflict = _render_preference_impact_notice(impacts)
+						if st.button("Save swap", type="primary", disabled=has_hard_conflict):
+							try:
+								swap_assignment_residents(
+									from_assignment_id,
+									to_assignment_id,
+									make_locked=make_locked,
+									lock_reason=lock_reason,
+								)
+							except ValueError as exc:
+								st.error(str(exc))
+							else:
+								clear_month_data_cache()
+								flash_success("Swap saved.")
+								st.rerun()
 
-	st.markdown("### Google Calendar publishing")
-	if not has_calendar_scopes(auth_session):
-		st.warning("Sign out and sign in again to grant Google Calendar access.")
-	else:
-		try:
-			calendars = _cached_writable_calendars(auth_session)
-		except Exception as exc:
-			st.error(f"Could not load Google calendars: {exc}")
-			calendars = []
-
-		if not calendars:
-			st.info("No writable Google calendars were found for this account.")
+		st.markdown("### Google Calendar publishing")
+		if not has_calendar_scopes(auth_session):
+			st.warning("Sign out and sign in again to grant Google Calendar access.")
 		else:
-			calendar_options = {
-				f"{item['summary']} · {item['accessRole']}{' · primary' if item.get('primary') else ''}": item["id"]
-				for item in calendars
-			}
-			user_default_calendar_id = str(get_user_default_google_calendar_id(auth_session.get("google_sub")) or "")
-			selected_calendar_id = user_default_calendar_id or str(period.get("google_calendar_id") or "")
-			selected_index = 0
-			for index, calendar_id in enumerate(calendar_options.values()):
-				if calendar_id == selected_calendar_id:
-					selected_index = index
-					break
-			calendar_label = st.selectbox("Calendar", list(calendar_options.keys()), index=selected_index)
-			calendar_id = calendar_options[calendar_label]
-			if st.button("Refresh Google Calendar status"):
-				_clear_google_calendar_caches()
-				st.rerun()
 			try:
-				existing_event_ids = _cached_existing_event_ids(int(period_id), calendar_id, auth_session)
+				calendars = _cached_writable_calendars(auth_session)
 			except Exception as exc:
-				st.error(f"Could not check existing Google Calendar events: {exc}")
-				existing_event_ids = []
-				can_publish = False
+				st.error(f"Could not load Google calendars: {exc}")
+				calendars = []
+
+			if not calendars:
+				st.info("No writable Google calendars were found for this account.")
 			else:
-				can_publish = True
-
-			if existing_event_ids:
-				st.warning(
-					f"Found {len(existing_event_ids)} existing Residency Scheduler events for this month in the selected calendar."
-				)
-				confirm_replace = st.checkbox(
-					"Delete those existing events, then publish the current schedule."
-				)
-			else:
-				st.info("No existing Residency Scheduler events were found for this month in the selected calendar.")
-				confirm_replace = True
-
-			publish_signature = _publish_signature(int(period_id), calendar_id, assignments)
-			publish_in_progress = bool(st.session_state.get(GOOGLE_PUBLISH_IN_PROGRESS_KEY))
-			wipe_signature = _calendar_action_signature("wipe", int(period_id), calendar_id)
-			wipe_in_progress = bool(st.session_state.get(GOOGLE_WIPE_IN_PROGRESS_KEY))
-			publish_disabled = not can_publish or not confirm_replace or publish_in_progress or wipe_in_progress
-			wipe_disabled = not can_publish or not existing_event_ids or publish_in_progress or wipe_in_progress
-			if publish_in_progress:
-				st.info("Google Calendar publish is already running.")
-			if wipe_in_progress:
-				st.info("Google Calendar wipe is already running.")
-
-			wipe_col, publish_col = st.columns([1, 1])
-
-			with wipe_col:
-				if st.button("Wipe Scheduler Events", disabled=wipe_disabled):
-					if _recent_calendar_action(wipe_signature, GOOGLE_WIPE_LAST_KEY):
-						flash_warning("These scheduler events were just wiped. Ignoring the duplicate click.")
-						st.rerun()
-					st.session_state[GOOGLE_WIPE_IN_PROGRESS_KEY] = True
-					try:
-						update_schedule_period_settings(
-							int(period_id),
-							int(period["required_count"]),
-							google_calendar_id=calendar_id,
-						)
-						set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
-						result = wipe_period_from_calendar(
-							int(period_id),
-							calendar_id,
-							auth_session,
-							existing_event_ids=list(existing_event_ids),
-						)
-					except Exception as exc:
-						flash_error(f"Google Calendar wipe failed: {exc}")
-						st.session_state[GOOGLE_WIPE_IN_PROGRESS_KEY] = False
-					else:
-						clear_month_data_cache()
-						_clear_google_event_cache()
-						_remember_calendar_action(wipe_signature, GOOGLE_WIPE_LAST_KEY)
-						st.session_state[GOOGLE_WIPE_IN_PROGRESS_KEY] = False
-						flash_success(f"Deleted {result.deleted_count} Residency Scheduler event(s) from Google Calendar.")
+				calendar_options = {
+					f"{item['summary']} · {item['accessRole']}{' · primary' if item.get('primary') else ''}": item["id"]
+					for item in calendars
+				}
+				user_default_calendar_id = str(get_user_default_google_calendar_id(auth_session.get("google_sub")) or "")
+				selected_calendar_id = user_default_calendar_id or str(period.get("google_calendar_id") or "")
+				selected_index = 0
+				for index, calendar_id in enumerate(calendar_options.values()):
+					if calendar_id == selected_calendar_id:
+						selected_index = index
+						break
+				calendar_label = st.selectbox("Calendar", list(calendar_options.keys()), index=selected_index)
+				calendar_id = calendar_options[calendar_label]
+				if st.button("Refresh Google Calendar status"):
+					_clear_google_calendar_caches()
 					st.rerun()
+				try:
+					existing_event_ids = _cached_existing_event_ids(int(period_id), calendar_id, auth_session)
+				except Exception as exc:
+					st.error(f"Could not check existing Google Calendar events: {exc}")
+					existing_event_ids = []
+					can_publish = False
+				else:
+					can_publish = True
 
-			with publish_col:
-				if st.button("Publish to Google Calendar", type="primary", disabled=publish_disabled):
-					if _recent_calendar_action(publish_signature, GOOGLE_PUBLISH_LAST_KEY):
-						flash_warning("This schedule was just published. Ignoring the duplicate click.")
+				if existing_event_ids:
+					st.warning(
+						f"Found {len(existing_event_ids)} existing Residency Scheduler events for this month in the selected calendar."
+					)
+					confirm_replace = st.checkbox(
+						"Delete those existing events, then publish the current schedule."
+					)
+				else:
+					st.info("No existing Residency Scheduler events were found for this month in the selected calendar.")
+					confirm_replace = True
+
+				publish_signature = _publish_signature(int(period_id), calendar_id, assignments)
+				publish_in_progress = bool(st.session_state.get(GOOGLE_PUBLISH_IN_PROGRESS_KEY))
+				wipe_signature = _calendar_action_signature("wipe", int(period_id), calendar_id)
+				wipe_in_progress = bool(st.session_state.get(GOOGLE_WIPE_IN_PROGRESS_KEY))
+				publish_disabled = not can_publish or not confirm_replace or publish_in_progress or wipe_in_progress
+				wipe_disabled = not can_publish or not existing_event_ids or publish_in_progress or wipe_in_progress
+				if publish_in_progress:
+					st.info("Google Calendar publish is already running.")
+				if wipe_in_progress:
+					st.info("Google Calendar wipe is already running.")
+
+				wipe_col, publish_col = st.columns([1, 1])
+
+				with wipe_col:
+					if st.button("Wipe Scheduler Events", disabled=wipe_disabled):
+						if _recent_calendar_action(wipe_signature, GOOGLE_WIPE_LAST_KEY):
+							flash_warning("These scheduler events were just wiped. Ignoring the duplicate click.")
+							st.rerun()
+						st.session_state[GOOGLE_WIPE_IN_PROGRESS_KEY] = True
+						try:
+							update_schedule_period_settings(
+								int(period_id),
+								int(period["required_count"]),
+								google_calendar_id=calendar_id,
+							)
+							set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
+							result = wipe_period_from_calendar(
+								int(period_id),
+								calendar_id,
+								auth_session,
+								existing_event_ids=list(existing_event_ids),
+							)
+						except Exception as exc:
+							flash_error(f"Google Calendar wipe failed: {exc}")
+							st.session_state[GOOGLE_WIPE_IN_PROGRESS_KEY] = False
+						else:
+							clear_month_data_cache()
+							_clear_google_event_cache()
+							_remember_calendar_action(wipe_signature, GOOGLE_WIPE_LAST_KEY)
+							st.session_state[GOOGLE_WIPE_IN_PROGRESS_KEY] = False
+							flash_success(f"Deleted {result.deleted_count} Residency Scheduler event(s) from Google Calendar.")
 						st.rerun()
-					st.session_state[GOOGLE_PUBLISH_IN_PROGRESS_KEY] = True
-					try:
-						update_schedule_period_settings(
-							int(period_id),
-							int(period["required_count"]),
-							google_calendar_id=calendar_id,
-						)
-						set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
-						result = publish_period_to_calendar(
-							int(period_id),
-							calendar_id,
-							auth_session,
-							existing_event_ids=list(existing_event_ids),
-						)
-					except Exception as exc:
-						flash_error(f"Google Calendar publish failed: {exc}")
-						st.session_state[GOOGLE_PUBLISH_IN_PROGRESS_KEY] = False
-					else:
-						clear_month_data_cache()
-						_clear_google_event_cache()
-						_remember_calendar_action(publish_signature, GOOGLE_PUBLISH_LAST_KEY)
-						st.session_state[GOOGLE_PUBLISH_IN_PROGRESS_KEY] = False
-						flash_success(
-							f"Published {result.inserted_count} assignments to Google Calendar. "
-							f"Deleted {result.deleted_count} prior scheduler events."
-						)
-					st.rerun()
 
-	with st.expander("ICS export"):
-		calendar_name = f"{int(period['year'])}-{int(period['month']):02d}-call-schedule"
-		st.download_button(
-			"Download call schedule ICS",
-			data=build_ical_calendar(assignments, calendar_name=calendar_name),
-			file_name=f"{calendar_name}.ics",
-			mime="text/calendar",
-			type="primary",
-		)
+				with publish_col:
+					if st.button("Publish to Google Calendar", type="primary", disabled=publish_disabled):
+						if _recent_calendar_action(publish_signature, GOOGLE_PUBLISH_LAST_KEY):
+							flash_warning("This schedule was just published. Ignoring the duplicate click.")
+							st.rerun()
+						st.session_state[GOOGLE_PUBLISH_IN_PROGRESS_KEY] = True
+						try:
+							update_schedule_period_settings(
+								int(period_id),
+								int(period["required_count"]),
+								google_calendar_id=calendar_id,
+							)
+							set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
+							result = publish_period_to_calendar(
+								int(period_id),
+								calendar_id,
+								auth_session,
+								existing_event_ids=list(existing_event_ids),
+							)
+						except Exception as exc:
+							flash_error(f"Google Calendar publish failed: {exc}")
+							st.session_state[GOOGLE_PUBLISH_IN_PROGRESS_KEY] = False
+						else:
+							clear_month_data_cache()
+							_clear_google_event_cache()
+							_remember_calendar_action(publish_signature, GOOGLE_PUBLISH_LAST_KEY)
+							st.session_state[GOOGLE_PUBLISH_IN_PROGRESS_KEY] = False
+							flash_success(
+								f"Published {result.inserted_count} assignments to Google Calendar. "
+								f"Deleted {result.deleted_count} prior scheduler events."
+							)
+						st.rerun()
+
+		with st.expander("ICS export"):
+			calendar_name = f"{int(period['year'])}-{int(period['month']):02d}-call-schedule"
+			st.download_button(
+				"Download call schedule ICS",
+				data=build_ical_calendar(assignments, calendar_name=calendar_name),
+				file_name=f"{calendar_name}.ics",
+				mime="text/calendar",
+				type="primary",
+			)
 else:
 	st.info("No assignments have been generated for this month yet.")
 
 runs = month_context["latest_runs"]
-with st.expander("Developer details"):
-	if runs.empty:
-		st.info("No solver runs recorded for this month.")
-	else:
-		st.markdown("Latest solver run")
-		st.dataframe(runs, width="stretch", hide_index=True)
+if can_manage_schedule:
+	with st.expander("Developer details"):
+		if runs.empty:
+			st.info("No solver runs recorded for this month.")
+		else:
+			st.markdown("Latest solver run")
+			st.dataframe(runs, width="stretch", hide_index=True)

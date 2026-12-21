@@ -992,3 +992,23 @@ def test_workload_summary_scope_supports_l3m_and_academic_ytd(isolated_db):
 	assert float(academic_ytd["workload_points"].sum()) == 2.5
 	assert int(l3m.loc[l3m["resident_name"] == "Ada", "total_shifts"].iloc[0]) == 1
 	assert int(l3m.loc[l3m["resident_name"] == "Ben", "total_shifts"].iloc[0]) == 2
+
+
+def test_resident_availability_mutations_require_ownership(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}]))
+	request_id = create_schedule_request(2, "2026-09-01", "2026-09-01", "vacation", "hard")
+	preference_id = create_recurring_preference(2, "prefer_off", 0, "2026-09-01")
+
+	with pytest.raises(ValueError):
+		update_schedule_request(request_id, 1, "2026-09-01", "2026-09-01", "prefer_off", "soft", owner_id=1)
+	with pytest.raises(ValueError):
+		delete_schedule_request(request_id, owner_id=1)
+	with pytest.raises(ValueError):
+		update_recurring_preference(preference_id, 1, "prefer_work", 0, "2026-09-01", owner_id=1)
+	with pytest.raises(ValueError):
+		delete_recurring_preference(preference_id, owner_id=1)
+	with pytest.raises(ValueError, match="Only the administrator"):
+		create_schedule_request(1, "2026-09-01", "2026-09-01", "assign", "hard", owner_id=1)
+
+	delete_schedule_request(request_id, owner_id=2)
+	delete_recurring_preference(preference_id, owner_id=2)

@@ -22,7 +22,6 @@ from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import Flow
 from streamlit_oauth import OAuth2Component, StreamlitOauthError
 
-from residency_scheduler.cache import get_cached_resident_access_snapshot
 from residency_scheduler.db import get_connection
 from residency_scheduler.ui import render_sidebar_logo
 
@@ -38,7 +37,6 @@ GOOGLE_REVOKE_ENDPOINT = "https://oauth2.googleapis.com/revoke"
 ADMIN_EMAIL = "aaronbastian31@gmail.com"
 AUTH_SESSION_KEY = "google_auth_session"
 OAUTH_STATE_KEY = "google_oauth_state"
-AUTHORIZATION_CACHE_KEY = "google_authorization_cache"
 EXPIRY_REFRESH_WINDOW = timedelta(minutes=5)
 OAUTH_STATE_TTL = timedelta(hours=1)
 GOOGLE_SIGN_IN_GUIDE_IMAGE_PATH = Path(__file__).resolve().parents[1] / "assets" / "google_sign_in_instructions.png"
@@ -105,12 +103,16 @@ def require_google_auth(render_sidebar: bool = True) -> dict[str, Any]:
 	st.stop()
 
 
-def require_page_auth() -> dict[str, Any]:
+def require_page_auth(*, administrator_only: bool = False) -> dict[str, Any]:
 	"""Initialize storage and enforce auth when Streamlit executes a page directly."""
 	from residency_scheduler.cache import ensure_database_initialized
 
 	ensure_database_initialized()
-	return require_google_auth(render_sidebar=False)
+	session = require_google_auth(render_sidebar=False)
+	if administrator_only and not is_administrator(session):
+		st.error("Only the administrator can manage schedules.")
+		st.stop()
+	return session
 
 
 def sign_out() -> None:
@@ -123,7 +125,6 @@ def sign_out() -> None:
 		delete_stored_google_token(google_sub)
 	st.session_state.pop(AUTH_SESSION_KEY, None)
 	st.session_state.pop(OAUTH_STATE_KEY, None)
-	st.session_state.pop(AUTHORIZATION_CACHE_KEY, None)
 	st.logout()
 
 
@@ -182,7 +183,11 @@ def _claim(user: Any, key: str) -> str:
 
 
 def _session_matches_profile(session: Any, profile: dict[str, Any]) -> bool:
-	return isinstance(session, dict) and str(session.get("google_sub") or "") == str(profile.get("sub") or "")
+	return (
+		isinstance(session, dict)
+		and session.get("google_sub") == profile.get("sub")
+		and _normalise_email(session.get("email")) == _normalise_email(profile.get("email"))
+	)
 
 
 def _render_auth_shell() -> None:
@@ -404,35 +409,24 @@ def _build_authorization_url(config: GoogleOAuthConfig, scopes: list[str], promp
 	return auth_url
 
 
-def is_user_allowed(profile: dict[str, Any], config: GoogleOAuthConfig | None = None) -> bool:
+def is_administrator(profile: dict[str, Any]) -> bool:
+	return _normalise_email(profile.get("email")) == ADMIN_EMAIL
+
+
+def active_resident_id(profile: dict[str, Any]) -> int | None:
 	email = _normalise_email(profile.get("email"))
 	if not email:
-		return False
-	if email == ADMIN_EMAIL:
-		return True
-	snapshot = get_cached_resident_access_snapshot()
-	fingerprint = str(snapshot.get("fingerprint") or "")
-	try:
-		cached = st.session_state.get(AUTHORIZATION_CACHE_KEY)
-	except Exception:
-		cached = None
-	if isinstance(cached, dict) and cached.get("email") == email and cached.get("fingerprint") == fingerprint:
-		return bool(cached.get("allowed"))
-	allowed = email in set(snapshot.get("emails") or ())
-	try:
-		st.session_state[AUTHORIZATION_CACHE_KEY] = {
-			"email": email,
-			"fingerprint": fingerprint,
-			"allowed": allowed,
-		}
-	except Exception:
-		pass
-	return allowed
+		return None
+	with get_connection() as conn:
+		rows = conn.execute(
+			"SELECT id FROM residents WHERE active = 1 AND LOWER(TRIM(email)) = ? LIMIT 2",
+			(email,),
+		).fetchall()
+	return int(rows[0]["id"]) if len(rows) == 1 else None
 
 
-def _session_user_is_allowed(session: dict[str, Any]) -> bool:
-	email = _normalise_email(session.get("email") or (session.get("profile") or {}).get("email"))
-	return is_user_allowed({"email": email})
+def is_user_allowed(profile: dict[str, Any], config: GoogleOAuthConfig | None = None) -> bool:
+	return is_administrator(profile) or active_resident_id(profile) is not None
 
 
 def _normalise_email(value: Any) -> str:

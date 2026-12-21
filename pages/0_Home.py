@@ -4,7 +4,7 @@ import calendar
 
 import streamlit as st
 
-from residency_scheduler.auth import require_page_auth
+from residency_scheduler.auth import is_administrator, require_page_auth
 from residency_scheduler.cache import (
 	clear_month_data_cache,
 	get_cached_assignments,
@@ -14,7 +14,7 @@ from residency_scheduler.cache import (
 from residency_scheduler.repository import update_schedule_period_settings
 from residency_scheduler.ui import flash_error, flash_success, render_page_header, render_user_guide
 
-require_page_auth()
+can_manage_schedule = is_administrator(require_page_auth())
 
 period_id = render_page_header(
 	"Residency Call Scheduler",
@@ -67,26 +67,27 @@ cols[1].metric("Residents/night", int(period["required_count"]))
 cols[2].metric("Total assignments", total_assignments)
 cols[3].metric("Active residents", len(active_residents))
 
-with st.expander("Month settings"):
-	with st.form("month_settings"):
-		required_count = st.number_input(
-			"Residents per night",
-			min_value=1,
-			max_value=10,
-			value=int(period["required_count"]),
-			step=1,
-		)
-		submitted = st.form_submit_button("Save month settings", type="primary")
+if can_manage_schedule:
+	with st.expander("Month settings"):
+		with st.form("month_settings"):
+			required_count = st.number_input(
+				"Residents per night",
+				min_value=1,
+				max_value=10,
+				value=int(period["required_count"]),
+				step=1,
+			)
+			submitted = st.form_submit_button("Save month settings", type="primary")
 
-if submitted:
-	try:
-		update_schedule_period_settings(int(period_id), int(required_count), period.get("google_calendar_id"))
-	except ValueError as exc:
-		flash_error(str(exc))
-	else:
-		clear_month_data_cache()
-		flash_success("Month settings saved.")
-	st.rerun()
+	if submitted:
+		try:
+			update_schedule_period_settings(int(period_id), int(required_count), period.get("google_calendar_id"))
+		except ValueError as exc:
+			flash_error(str(exc))
+		else:
+			clear_month_data_cache()
+			flash_success("Month settings saved.")
+		st.rerun()
 
 if not assignments.empty:
 	st.caption(f"{len(assignments)} assignment(s) currently generated for this month.")

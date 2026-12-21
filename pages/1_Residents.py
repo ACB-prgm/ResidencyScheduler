@@ -10,7 +10,7 @@ from residency_scheduler.cache import clear_all_data_caches, get_cached_resident
 from residency_scheduler.repository import save_residents
 from residency_scheduler.ui import flash_error, flash_success, render_page_header, render_user_guide
 
-require_page_auth()
+require_page_auth(administrator_only=True)
 
 def color_swatch_data_uri(color: str | None) -> str:
 	if not color:
@@ -55,9 +55,9 @@ render_user_guide(
 	- **Name:** the resident name shown in dropdowns, schedules, and calendar events.
 	- **PGY:** postgraduate year level from 1 through 5. Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category when feasible.
 	- **Min/Max:** optional monthly shift bounds. Min asks the solver to reach at least that many shifts; Max prevents assignments above the limit.
-	- **Email:** contact reference and app access control. Only residents with email addresses listed here can sign in and use the application.
+	- **Email:** contact reference and app access control. An active resident with a unique roster email can sign in.
 	- **Color/Swatch:** the color used for that resident in the schedule calendar. Colors must be unique.
-	- **Active:** inactive residents are kept for history but are not used for new schedules.
+	- **Active:** marking a resident inactive removes sign-in and scheduling access while preserving history.
 
 	Removing a resident row marks that resident inactive instead of deleting historical schedule data. Use **Save residents** after roster changes.
 	""",

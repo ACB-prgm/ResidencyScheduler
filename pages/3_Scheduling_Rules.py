@@ -25,7 +25,7 @@ RULE_TYPE_LABELS = {
 }
 RULE_TYPE_BY_LABEL = {label: value for value, label in RULE_TYPE_LABELS.items()}
 
-require_page_auth()
+require_page_auth(administrator_only=True)
 
 
 def _rule_summary(row) -> str:

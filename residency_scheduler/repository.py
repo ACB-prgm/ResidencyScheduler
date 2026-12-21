@@ -348,7 +348,11 @@ def create_recurring_preference(
 	effective_start_date: date | str,
 	effective_end_date: date | str | None = None,
 	reason: str | None = None,
+	*,
+	owner_id: int | None = None,
 ) -> int:
+	if owner_id is not None and int(resident_id) != owner_id:
+		raise ValueError("You can only manage your own availability.")
 	request_type, weekday, start, end = _coerce_recurring_preference_values(
 		request_type,
 		weekday,
@@ -380,7 +384,11 @@ def update_recurring_preference(
 	effective_start_date: date | str,
 	effective_end_date: date | str | None = None,
 	reason: str | None = None,
+	*,
+	owner_id: int | None = None,
 ) -> None:
+	if owner_id is not None and int(resident_id) != owner_id:
+		raise ValueError("You can only manage your own availability.")
 	request_type, weekday, start, end = _coerce_recurring_preference_values(
 		request_type,
 		weekday,
@@ -392,18 +400,18 @@ def update_recurring_preference(
 			"SELECT resident_id FROM recurring_preferences WHERE id = ?",
 			(int(preference_id),),
 		).fetchone()
-	if current is None:
+	if current is None or (owner_id is not None and int(current["resident_id"]) != owner_id):
 		raise ValueError(f"Recurring preference #{preference_id} was not found.")
 	active_resident_ids = set(get_residents(active_only=True)["id"].astype(int).tolist())
 	if int(resident_id) not in active_resident_ids and int(resident_id) != int(current["resident_id"]):
 		raise ValueError("Select a valid active resident.")
 	with get_connection() as conn:
-		conn.execute(
+		cursor = conn.execute(
 			"""
 			UPDATE recurring_preferences
 			SET resident_id = ?, request_type = ?, weekday = ?, effective_start_date = ?,
 				effective_end_date = ?, priority = 'soft', reason = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE id = ?
+			WHERE id = ? AND resident_id = COALESCE(?, resident_id)
 			""",
 			(
 				int(resident_id),
@@ -413,13 +421,21 @@ def update_recurring_preference(
 				end.isoformat() if end else None,
 				reason or "",
 				int(preference_id),
+				owner_id,
 			),
 		)
+		if cursor.rowcount == 0:
+			raise ValueError(f"Recurring preference #{preference_id} was not found.")
 
 
-def delete_recurring_preference(preference_id: int) -> None:
+def delete_recurring_preference(preference_id: int, *, owner_id: int | None = None) -> None:
 	with get_connection() as conn:
-		conn.execute("DELETE FROM recurring_preferences WHERE id = ?", (int(preference_id),))
+		cursor = conn.execute(
+			"DELETE FROM recurring_preferences WHERE id = ? AND resident_id = COALESCE(?, resident_id)",
+			(int(preference_id), owner_id),
+		)
+		if owner_id is not None and cursor.rowcount == 0:
+			raise ValueError("This recurring preference is no longer available to edit.")
 
 
 def _coerce_recurring_preference_values(
@@ -623,6 +639,8 @@ def create_schedule_request(
 	request_type: str,
 	priority: str | None,
 	reason: str | None = None,
+	*,
+	owner_id: int | None = None,
 ) -> int:
 	start = _coerce_date(start_date, "Start date")
 	end = _coerce_date(end_date, "End date")
@@ -633,6 +651,11 @@ def create_schedule_request(
 		raise ValueError(f"Invalid request type '{request_type}'.")
 	priority_value = default_priority_for_request_type(request_type) if priority is None or str(priority).strip() == "" else priority
 	priority = str(priority_value).strip().lower()
+	if owner_id is not None:
+		if int(resident_id) != owner_id:
+			raise ValueError("You can only manage your own availability.")
+		if request_type == "assign" or (request_type == "prefer_work" and priority == "hard"):
+			raise ValueError("Only the administrator can require an assignment.")
 	if priority not in PRIORITIES:
 		raise ValueError(f"Invalid priority '{priority_value}'.")
 	active_resident_ids = set(get_residents(active_only=True)["id"].astype(int).tolist())
@@ -663,6 +686,8 @@ def update_schedule_request(
 	request_type: str,
 	priority: str | None,
 	reason: str | None = None,
+	*,
+	owner_id: int | None = None,
 ) -> None:
 	start = _coerce_date(start_date, "Start date")
 	end = _coerce_date(end_date, "End date")
@@ -673,11 +698,16 @@ def update_schedule_request(
 		raise ValueError(f"Invalid request type '{request_type}'.")
 	priority_value = default_priority_for_request_type(request_type) if priority is None or str(priority).strip() == "" else priority
 	priority = str(priority_value).strip().lower()
+	if owner_id is not None:
+		if int(resident_id) != owner_id:
+			raise ValueError("You can only manage your own availability.")
+		if request_type == "assign" or (request_type == "prefer_work" and priority == "hard"):
+			raise ValueError("Only the administrator can require an assignment.")
 	if priority not in PRIORITIES:
 		raise ValueError(f"Invalid priority '{priority_value}'.")
 	with get_connection() as conn:
 		current = conn.execute("SELECT resident_id FROM schedule_requests WHERE id = ?", (int(request_id),)).fetchone()
-	if current is None:
+	if current is None or (owner_id is not None and int(current["resident_id"]) != owner_id):
 		raise ValueError(f"Availability/preference #{request_id} was not found.")
 	active_resident_ids = set(get_residents(active_only=True)["id"].astype(int).tolist())
 	if int(resident_id) not in active_resident_ids and int(resident_id) != int(current["resident_id"]):
@@ -693,17 +723,26 @@ def update_schedule_request(
 			UPDATE schedule_requests
 			SET resident_id = ?, start_date = ?, end_date = ?, request_type = ?, priority = ?,
 				reason = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE id = ?
+			WHERE id = ? AND (? = 1 OR (resident_id = ? AND request_type != 'assign' AND NOT (request_type = 'prefer_work' AND priority = 'hard')))
 			""",
-			(int(resident_id), start.isoformat(), end.isoformat(), request_type, priority, reason or "", int(request_id)),
+			(int(resident_id), start.isoformat(), end.isoformat(), request_type, priority, reason or "", int(request_id), int(owner_id is None), owner_id),
 		)
 		if cursor.rowcount == 0:
 			raise ValueError(f"Availability/preference #{request_id} was not found.")
 
 
-def delete_schedule_request(request_id: int) -> None:
+def delete_schedule_request(request_id: int, *, owner_id: int | None = None) -> None:
 	with get_connection() as conn:
-		conn.execute("DELETE FROM schedule_requests WHERE id = ?", (int(request_id),))
+		cursor = conn.execute(
+			"""
+			DELETE FROM schedule_requests WHERE id = ?
+			AND (? = 1 OR (resident_id = ? AND request_type != 'assign'
+				AND NOT (request_type = 'prefer_work' AND priority = 'hard')))
+			""",
+			(int(request_id), int(owner_id is None), owner_id),
+		)
+		if owner_id is not None and cursor.rowcount == 0:
+			raise ValueError("This dated entry is no longer available to edit.")
 
 
 def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:

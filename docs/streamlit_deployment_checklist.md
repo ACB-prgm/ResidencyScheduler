@@ -29,7 +29,7 @@ redirect_uri = "https://huntingtonhealthresidencyscheduler.streamlit.app"
 token_encryption_key = "base64-url-safe-fernet-key"
 ```
 
-The deployed app can be public, but scheduler access is limited after Google sign-in to emails listed in the Residents table, plus `aaronbastian31@gmail.com`.
+The deployed app can be public, but scheduler access is limited after Google sign-in to unique emails of active residents, plus `aaronbastian31@gmail.com`.
 
 ## Google Cloud Console
 

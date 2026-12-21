@@ -43,13 +43,13 @@ def isolated_db(tmp_path, monkeypatch):
 	get_or_create_schedule_period(2026, 9, required_count=1)
 
 
-def authenticated_session() -> dict:
+def authenticated_session(email="aaronbastian31@gmail.com") -> dict:
 	return {
 		"google_sub": "test-google-sub",
-		"email": "ada@example.com",
+		"email": email,
 		"name": "Test User",
 		"picture": "",
-		"profile": {"sub": "test-google-sub", "email": "ada@example.com"},
+		"profile": {"sub": "test-google-sub", "email": email},
 		"token": {},
 		"scopes": ["openid", "email", "profile", *GOOGLE_CALENDAR_SCOPES],
 		"expires_at": "2099-01-01T00:00:00+00:00",
@@ -305,7 +305,7 @@ def test_residents_guide_mentions_email_access_control(isolated_db):
 	app.run(timeout=5)
 
 	assert not app.exception
-	assert any("Only residents with email addresses listed here can sign in" in item.value for item in app.markdown)
+	assert any("An active resident with a unique roster email can sign in" in item.value for item in app.markdown)
 
 
 def test_home_help_is_consolidated_and_month_settings_is_collapsed_section(isolated_db):
@@ -580,3 +580,32 @@ def test_scheduling_rules_page_cancel_exits_edit_mode(isolated_db):
 
 	assert not app.exception
 	assert "Add rule" in [button.label for button in app.button]
+
+
+def test_resident_views_schedule_and_manages_only_own_availability(isolated_db):
+	period_id = get_or_create_schedule_period(2026, 9)
+	ada_id = create_schedule_request(1, "2026-09-01", "2026-09-01", "prefer_off", "soft")
+	ben_id = create_schedule_request(2, "2026-09-02", "2026-09-02", "prefer_off", "soft")
+	save_assignments(period_id, [{"work_date": "2026-09-01", "resident_id": 1}])
+
+	for script in ("pages/1_Residents.py", "pages/3_Scheduling_Rules.py"):
+		app = AppTest.from_file(script)
+		app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")
+		app.run()
+		assert app.error[0].value == "Only the administrator can manage schedules."
+
+	app = AppTest.from_file("pages/4_Generate_Schedule.py")
+	app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")
+	app.query_params["month"] = "2026-09"
+	app.run()
+	assert not app.exception
+	assert all(button.label not in {"Run scheduler", "Delete local schedule", "Save swap", "Publish to Google Calendar"} for button in app.button)
+
+	app = AppTest.from_file("pages/2_Availability_and_Preferences.py")
+	app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")
+	app.query_params["month"] = "2026-09"
+	app.run()
+	assert not app.exception
+	assert f"edit_dated_{ada_id}" in {button.key for button in app.button}
+	assert f"edit_dated_{ben_id}" not in {button.key for button in app.button}
+	assert "assign" not in next(widget.options for widget in app.selectbox if widget.label == "Availability type")

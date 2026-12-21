@@ -5,7 +5,7 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
-from residency_scheduler.auth import current_user_is_allowed, require_page_auth
+from residency_scheduler.auth import active_resident_id, is_administrator, require_page_auth
 from residency_scheduler.cache import (
 	clear_schedule_request_cache,
 	get_cached_hard_schedule_requests_for_conflict_check,
@@ -44,7 +44,13 @@ REQUEST_TYPE_OPTIONS = [
 ]
 RECURRING_TYPE_OPTIONS = ["prefer_off", "prefer_work"]
 
-require_page_auth()
+auth_session = require_page_auth()
+can_manage_schedule = is_administrator(auth_session)
+owner_id = None if can_manage_schedule else active_resident_id(auth_session)
+if not can_manage_schedule and owner_id is None:
+	st.stop()
+
+dated_types = REQUEST_TYPE_OPTIONS if can_manage_schedule else [kind for kind in REQUEST_TYPE_OPTIONS if kind != "assign"]
 
 
 def _display_type(value: str) -> str:
@@ -130,6 +136,8 @@ render_user_guide(
 render_card_action_styles()
 
 all_residents = get_cached_residents(active_only=False)
+if owner_id is not None:
+	all_residents = all_residents[all_residents["id"] == owner_id]
 active_residents = all_residents[all_residents["active"].astype(bool)].copy() if not all_residents.empty else all_residents
 if active_residents.empty:
 	st.warning("Add active residents before entering availability and preferences.")
@@ -142,6 +150,16 @@ default_date = date(int(period["year"]), int(period["month"]), 1)
 dated = get_cached_schedule_requests_for_editor(period_id)
 hard_request_snapshot = get_cached_hard_schedule_requests_for_conflict_check()
 recurring = get_cached_recurring_preferences_for_editor()
+if owner_id is not None:
+	dated = dated[dated["resident_id"] == owner_id]
+	recurring = recurring[recurring["resident_id"] == owner_id]
+	hard_request_snapshot = hard_request_snapshot[hard_request_snapshot["resident_id"] == owner_id]
+
+def can_edit_dated(row) -> bool:
+	return can_manage_schedule or (
+		row["request_type"] != "assign"
+		and not (row["request_type"] == "prefer_work" and row["priority"] == "hard")
+	)
 
 metric_cols = st.columns(3)
 metric_cols[0].metric("Active residents", len(active_residents))
@@ -189,7 +207,7 @@ with dated_tab:
 		st.session_state[end_key] = st.session_state[start_key]
 
 	edit_id = st.session_state.get(edit_key)
-	is_editing = edit_id is not None and not dated.empty and int(edit_id) in set(dated["id"].astype(int))
+	is_editing = edit_id is not None and not dated.empty and int(edit_id) in {int(row["id"]) for _, row in dated.iterrows() if can_edit_dated(row)}
 	if edit_id is not None and not is_editing:
 		st.session_state.pop(edit_key, None)
 		edit_id = None
@@ -225,21 +243,22 @@ with dated_tab:
 			st.session_state[end_key] = st.session_state[start_key]
 
 	def render_dated_form() -> None:
-		if not current_user_is_allowed():
-			st.rerun(scope="app")
 		current_edit_id = st.session_state.get(edit_key)
 		current_is_editing = (
 			current_edit_id is not None
 			and not dated.empty
-			and int(current_edit_id) in set(dated["id"].astype(int))
+			and int(current_edit_id) in {int(row["id"]) for _, row in dated.iterrows() if can_edit_dated(row)}
 		)
 		current_resident_options = all_resident_options if current_is_editing else active_resident_options
 		st.subheader("Edit Dated Availability" if current_is_editing else "+ Add Dated Availability")
-		request_type = st.selectbox("Availability type", REQUEST_TYPE_OPTIONS, key=type_key, on_change=sync_dated_priority)
+		request_type = st.selectbox("Availability type", dated_types, key=type_key, on_change=sync_dated_priority)
 		resident_label = st.selectbox("Resident", list(current_resident_options), key=resident_key)
 		start_date = st.date_input("Start date", key=start_key, on_change=sync_dated_end)
 		end_date = st.date_input("End date", min_value=start_date, key=end_key)
-		priority = st.selectbox("Priority", ["hard", "soft"], key=priority_key)
+		priorities = ["soft"] if not can_manage_schedule and request_type == "prefer_work" else ["hard", "soft"]
+		if st.session_state.get(priority_key) not in priorities:
+			st.session_state[priority_key] = priorities[0]
+		priority = st.selectbox("Priority", priorities, key=priority_key)
 		description = st.text_input("Description", key=description_key)
 		conflicts = find_hard_schedule_request_conflicts(
 			hard_request_snapshot,
@@ -275,6 +294,7 @@ with dated_tab:
 					request_type,
 					priority,
 					description,
+					owner_id=owner_id,
 				)
 			else:
 				create_schedule_request(
@@ -284,6 +304,7 @@ with dated_tab:
 					request_type,
 					priority,
 					description,
+					owner_id=owner_id,
 				)
 		except ValueError as exc:
 			if str(exc).startswith("Conflicting hard requests"):
@@ -329,11 +350,17 @@ with dated_tab:
 						if row["reason"]:
 							st.caption(f"Description: {row['reason']}")
 					with actions:
+						if not can_edit_dated(row):
+							continue
 						if st.button("Edit", key=f"edit_dated_{int(row['id'])}", width="stretch"):
 							load_dated(row)
 							st.rerun()
 						if st.button("Delete", key=f"delete_dated_{int(row['id'])}", width="stretch"):
-							delete_schedule_request(int(row["id"]))
+							try:
+								delete_schedule_request(int(row["id"]), owner_id=owner_id)
+							except ValueError as exc:
+								st.error(str(exc))
+								continue
 							if st.session_state.get(edit_key) == int(row["id"]):
 								queue_dated_reset()
 							clear_schedule_request_cache()
@@ -413,8 +440,6 @@ with recurring_tab:
 			st.session_state[end_key] = st.session_state[start_key]
 
 	def render_recurring_form() -> None:
-		if not current_user_is_allowed():
-			st.rerun(scope="app")
 		current_edit_id = st.session_state.get(edit_key)
 		current_is_editing = (
 			current_edit_id is not None
@@ -455,6 +480,7 @@ with recurring_tab:
 					start_date,
 					end_date,
 					description,
+					owner_id=owner_id,
 				)
 			else:
 				create_recurring_preference(
@@ -464,6 +490,7 @@ with recurring_tab:
 					start_date,
 					end_date,
 					description,
+					owner_id=owner_id,
 				)
 		except ValueError as exc:
 			st.error(str(exc))
@@ -516,7 +543,11 @@ with recurring_tab:
 							load_recurring(row)
 							st.rerun()
 						if st.button("Delete", key=f"delete_recurring_{int(row['id'])}", width="stretch"):
-							delete_recurring_preference(int(row["id"]))
+							try:
+								delete_recurring_preference(int(row["id"]), owner_id=owner_id)
+							except ValueError as exc:
+								st.error(str(exc))
+								continue
 							if st.session_state.get(edit_key) == int(row["id"]):
 								queue_recurring_reset()
 							clear_schedule_request_cache()

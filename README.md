@@ -109,9 +109,9 @@ redirect_uri = "https://huntingtonhealthresidencyscheduler.streamlit.app"
 token_encryption_key = "base64-url-safe-fernet-key"
 ```
 
-For local development, use the same sections with `auth.redirect_uri = "http://localhost:8501/oauth2callback"` and `google.redirect_uri = "http://localhost:8501"`. Authenticated user details are cached in the Streamlit session, and roster authorization is served from an in-memory snapshot rather than querying Neon on every rerun. New browser sessions use Streamlit's OIDC cookie to identify the user, restore the encrypted Calendar token from Neon, refresh it when needed, and request Calendar authorization only when no usable refresh token remains.
+For local development, use the same sections with `auth.redirect_uri = "http://localhost:8501/oauth2callback"` and `google.redirect_uri = "http://localhost:8501"`. Authenticated user details are cached in the Streamlit session, and roster authorization is checked against the current database. New browser sessions use Streamlit's OIDC cookie to identify the user, restore the encrypted Calendar token from Neon, refresh it when needed, and request Calendar authorization only when no usable refresh token remains.
 
-Access is limited to Google accounts whose email appears in the Residents table, plus the administrator account `aaronbastian31@gmail.com`. Residents without email addresses cannot sign in.
+An active resident with a unique roster email can sign in, view schedules, and manage their own availability. The administrator account `aaronbastian31@gmail.com` manages the roster, hard assignments, rules, generation, and publishing. Deactivating a resident removes their access and preserves their history.
 
 Add these Google Calendar API scopes to the OAuth consent screen:
 
