@@ -7,6 +7,7 @@ from residency_scheduler.db import get_database_url
 
 
 def test_local_neon_file_is_ignored_by_runtime_config(tmp_path, monkeypatch):
+	monkeypatch.setattr("residency_scheduler.db._streamlit_secret_database_url", lambda: None)
 	monkeypatch.chdir(tmp_path)
 	(tmp_path / "NeonPostgres").write_text("postgresql://user:pass@example.com/db", encoding="utf-8")
 	for key in [
@@ -21,6 +22,7 @@ def test_local_neon_file_is_ignored_by_runtime_config(tmp_path, monkeypatch):
 
 
 def test_local_sqlite_fallback_is_only_when_no_neon_is_configured(tmp_path, monkeypatch):
+	monkeypatch.setattr("residency_scheduler.db._streamlit_secret_database_url", lambda: None)
 	monkeypatch.chdir(tmp_path)
 	for key in [
 		"RESIDENCY_SCHEDULER_DB",
@@ -136,55 +138,19 @@ def test_month_cache_clear_removes_versioned_remote_cache_entries(tmp_path, monk
 	assert int(second.iloc[0]["value"]) == 2
 
 
-def test_resident_access_snapshot_reuses_cached_roster(tmp_path, monkeypatch):
-	monkeypatch.setenv("RESIDENCY_SCHEDULER_DB", str(tmp_path / "access-cache.sqlite"))
-	monkeypatch.setattr(cache, "primary_database_is_remote", lambda: False)
-	calls = {"count": 0}
+def test_remote_cache_expires_and_is_scoped_by_database(tmp_path, monkeypatch):
+	cache_path = tmp_path / "shared-cache.sqlite"
+	monkeypatch.setattr(cache, "primary_database_is_remote", lambda: True)
+	monkeypatch.setattr(cache, "get_cache_db_path", lambda: cache_path)
+	database = "postgresql://staging/scheduler"
+	monkeypatch.setattr(cache, "get_database_url", lambda: database)
 
-	def load_residents(active_only=False):
-		assert active_only is False
-		calls["count"] += 1
-		return pd.DataFrame(
-			[
-				{"email": " Ada@Example.com "},
-				{"email": "ada@example.com"},
-				{"email": ""},
-			]
-		)
-
-	monkeypatch.setattr(cache.repository, "get_residents", load_residents)
-	cache.clear_all_data_caches()
-
-	first = cache.get_cached_resident_access_snapshot()
-	second = cache.get_cached_resident_access_snapshot()
-
-	assert calls["count"] == 1
-	assert first == second
-	assert first["emails"] == ("ada@example.com",)
-	assert first["fingerprint"]
-
-
-def test_reference_cache_clear_refreshes_resident_access_snapshot(tmp_path, monkeypatch):
-	monkeypatch.setenv("RESIDENCY_SCHEDULER_DB", str(tmp_path / "access-refresh.sqlite"))
-	monkeypatch.setattr(cache, "primary_database_is_remote", lambda: False)
-	emails = ["first@example.com"]
-
-	monkeypatch.setattr(
-		cache.repository,
-		"get_residents",
-		lambda active_only=False: pd.DataFrame([{"email": value} for value in emails]),
-	)
-	cache.clear_all_data_caches()
-
-	first = cache.get_cached_resident_access_snapshot()
-	emails[:] = ["second@example.com"]
-	still_cached = cache.get_cached_resident_access_snapshot()
-	cache.clear_reference_data_cache()
-	refreshed = cache.get_cached_resident_access_snapshot()
-
-	assert still_cached == first
-	assert refreshed["emails"] == ("second@example.com",)
-	assert refreshed["fingerprint"] != first["fingerprint"]
+	assert cache._read_through_local_cache("month:1:assignments", lambda: "staging") == "staging"
+	database = "postgresql://production/scheduler"
+	assert cache._read_through_local_cache("month:1:assignments", lambda: "production") == "production"
+	with cache._local_cache_connection() as conn:
+		conn.execute("UPDATE local_cache SET updated_at = '2000-01-01T00:00:00+00:00'")
+	assert cache._read_through_local_cache("month:1:assignments", lambda: "new") == "new"
 
 
 def test_request_cache_clear_keeps_unrelated_month_cache_entries(tmp_path, monkeypatch):

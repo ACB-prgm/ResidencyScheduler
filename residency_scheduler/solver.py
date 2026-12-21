@@ -3,21 +3,27 @@ from __future__ import annotations
 import calendar
 import random
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date
 
 import pandas as pd
 from ortools.sat.python import cp_model
 
+from residency_scheduler.db import scheduling_transaction
 from residency_scheduler.repository import (
-	HARD_UNAVAILABLE_TYPES,
+	HARD_OFF_REQUEST_TYPES,
+	HARD_WORK_REQUEST_TYPES,
 	SCHEDULE_RULE_TYPES,
+	explicit_hard_rule_dates,
+	get_assignments,
 	get_expanded_schedule_requests,
 	get_period,
 	get_prior_assignment_history,
 	get_residents,
 	get_schedule_rules,
+	hard_request_groups,
 	record_solver_run,
 	save_assignments,
+	weekday_rule_groups,
 )
 from residency_scheduler.shift_categories import (
 	SHIFT_WEIGHT_UNITS_BY_CATEGORY,
@@ -34,6 +40,7 @@ ROLLING_TOTAL_SURPLUS_PENALTY = 800
 ROLLING_CATEGORY_SURPLUS_PENALTY = 300
 RANDOM_TIE_BREAK_MAX = 100
 SOFT_AWAY_ROTATION_PENALTY = 100000
+MIN_SHIFT_SHORTFALL_PENALTY = 25000
 
 
 @dataclass(frozen=True)
@@ -44,12 +51,25 @@ class SolverResult:
 	warnings: list[str]
 
 
+def _schedule_snapshot(period_id: int):
+	return (
+		get_period(period_id),
+		get_residents(active_only=True),
+		get_expanded_schedule_requests(period_id),
+		get_schedule_rules(period_id).sort_values("id").reset_index(drop=True),
+		get_prior_assignment_history(period_id, months=3),
+		get_assignments(period_id),
+	)
+
+
 def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int | None = None) -> SolverResult:
-	period = get_period(period_id)
-	residents = get_residents(active_only=True)
-	requests = get_expanded_schedule_requests(period_id)
-	rules = get_schedule_rules(period_id)
-	prior_history = get_prior_assignment_history(period_id, months=3)
+	with scheduling_transaction():
+		original = _schedule_snapshot(period_id)
+	period, residents, requests, rules, prior_history, _ = original
+	rules = rules[rules["resident_id"].isin(residents["id"])].assign(
+		rule_type=lambda frame: frame["rule_type"].str.lower(),
+		priority=lambda frame: frame["priority"].str.lower(),
+	)
 	dates = _month_dates(period["year"], period["month"])
 	required_count = int(period["required_count"])
 
@@ -77,21 +97,13 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 	for work_date in date_keys:
 		model.Add(sum(works[(resident_id, work_date)] for resident_id in resident_ids) == required_count)
 
-	hard_unavailable = requests[
-		(requests["priority"].str.lower() == "hard")
-		& (requests["request_type"].str.lower().isin(HARD_UNAVAILABLE_TYPES | {"prefer_off"}))
-	]
+	hard_assignments, hard_unavailable = hard_request_groups(requests)
 	for row in hard_unavailable.itertuples():
 		model.Add(works[(int(row.resident_id), str(row.work_date))] == 0)
-
-	hard_assignments = requests[
-		(requests["priority"].str.lower() == "hard")
-		& (requests["request_type"].str.lower().isin({"assign", "prefer_work"}))
-	]
 	for row in hard_assignments.itertuples():
 		model.Add(works[(int(row.resident_id), str(row.work_date))] == 1)
 
-	hard_away_allowed_dates = _explicit_hard_rule_dates(rules, hard_assignments, dates)
+	hard_away_allowed_dates = explicit_hard_rule_dates(rules, hard_assignments, dates)
 	hard_away_rules = rules[
 		(rules["priority"].str.lower() == "hard")
 		& (rules["rule_type"].str.lower() == "away_rotation")
@@ -114,6 +126,12 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 		resident_id: sum(works[(resident_id, work_date)] for work_date in date_keys)
 		for resident_id in resident_ids
 	}
+	for row in residents.itertuples():
+		if pd.notna(row.min_shifts) and int(row.min_shifts) > 0:
+			target = min(int(row.min_shifts), len(date_keys))
+			shortfall = model.NewIntVar(0, target, f"minimum_shortfall_{row.id}")
+			model.Add(shortfall >= target - total_shift_counts[int(row.id)])
+			objective_terms.append(shortfall * MIN_SHIFT_SHORTFALL_PENALTY)
 	total_surplus = _add_distribution_objective(
 		model=model,
 		objective_terms=objective_terms,
@@ -164,9 +182,9 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 		work_date = str(row.work_date)
 		if priority != "soft" or (resident_id, work_date) not in works:
 			continue
-		if request_type == "prefer_off":
+		if request_type in HARD_OFF_REQUEST_TYPES:
 			objective_terms.append(works[(resident_id, work_date)] * 100)
-		elif request_type in {"prefer_work", "assign"}:
+		elif request_type in HARD_WORK_REQUEST_TYPES:
 			objective_terms.append((1 - works[(resident_id, work_date)]) * 10)
 
 	for row in rules.itertuples():
@@ -183,49 +201,28 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 			objective_terms.append(back_to_back * 40)
 
 	for row in rules.itertuples():
-		rule_type = str(row.rule_type).lower()
+		if row.rule_type == "away_rotation":
+			continue
 		resident_id = int(row.resident_id)
 		target_count = int(row.target_count)
-		priority = str(row.priority).lower()
-
-		if rule_type == "weekday_count":
-			rule_dates = [d.isoformat() for d in dates if d.weekday() == int(row.weekday)]
-			total = sum(works[(resident_id, work_date)] for work_date in rule_dates)
-			if priority == "hard":
+		for group_index, group in enumerate(weekday_rule_groups(row, dates)):
+			group_terms = []
+			for date_index, shift_dates in enumerate(group):
+				shift_vars = [works[(resident_id, work_date)] for work_date in shift_dates]
+				if len(shift_vars) == 1:
+					group_terms.append(shift_vars[0])
+				else:
+					pair = model.NewBoolVar(f"rule_pair_{row.id}_{date_index}")
+					model.AddMinEquality(pair, shift_vars)
+					group_terms.append(pair)
+			total = sum(group_terms)
+			if row.priority == "hard":
 				model.Add(total == target_count)
 			else:
-				deviation = model.NewIntVar(0, len(rule_dates), f"rule_deviation_{row.id}")
+				bound = max(target_count, abs(len(group) - target_count))
+				deviation = model.NewIntVar(0, bound, f"rule_deviation_{row.id}_{group_index}")
 				model.AddAbsEquality(deviation, total - target_count)
 				objective_terms.append(deviation * 60)
-		elif rule_type == "weekday_pair_count":
-			pair_dates = _paired_date_keys(dates, int(row.weekday), int(row.paired_weekday))
-			pair_vars = []
-			for first, second in pair_dates:
-				pair_var = model.NewBoolVar(f"rule_pair_{row.id}_{first}_{second}")
-				model.AddBoolAnd([works[(resident_id, first)], works[(resident_id, second)]]).OnlyEnforceIf(pair_var)
-				model.AddBoolOr([works[(resident_id, first)].Not(), works[(resident_id, second)].Not()]).OnlyEnforceIf(pair_var.Not())
-				pair_vars.append(pair_var)
-
-			weekday_dates = [d.isoformat() for d in dates if d.weekday() == int(row.weekday)]
-			paired_weekday_dates = [d.isoformat() for d in dates if d.weekday() == int(row.paired_weekday)]
-			pair_total = sum(pair_vars)
-			weekday_total = sum(works[(resident_id, work_date)] for work_date in weekday_dates)
-			paired_weekday_total = sum(works[(resident_id, work_date)] for work_date in paired_weekday_dates)
-			if priority == "hard":
-				model.Add(pair_total == target_count)
-				model.Add(weekday_total == target_count)
-				model.Add(paired_weekday_total == target_count)
-			else:
-				for suffix, total, max_count in [
-					("pair", pair_total, len(pair_dates)),
-					("weekday", weekday_total, len(weekday_dates)),
-					("paired_weekday", paired_weekday_total, len(paired_weekday_dates)),
-				]:
-					deviation = model.NewIntVar(0, max_count, f"rule_{suffix}_deviation_{row.id}")
-					model.AddAbsEquality(deviation, total - target_count)
-					objective_terms.append(deviation * 60)
-		elif rule_type == "away_rotation":
-			continue
 
 	random_terms = _random_tie_break_terms(
 		works=works,
@@ -263,46 +260,20 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 					}
 				)
 
-	save_assignments(period_id, assignments)
-	result = SolverResult(status_name, assignments, float(solver.ObjectiveValue()), [])
-	record_solver_run(period_id, result.status, result.objective_score, result.warnings)
+	with scheduling_transaction():
+		current = _schedule_snapshot(period_id)
+		if original[0] != current[0] or any(not before.equals(after) for before, after in zip(original[1:], current[1:])):
+			result = SolverResult("STALE_INPUT", [], None, ["The schedule or its inputs changed during generation. Run the scheduler again."])
+		else:
+			save_assignments(period_id, assignments)
+			result = SolverResult(status_name, assignments, float(solver.ObjectiveValue()), [])
+		record_solver_run(period_id, result.status, result.objective_score, result.warnings)
 	return result
 
 
 def _month_dates(year: int, month: int) -> list[date]:
 	last_day = calendar.monthrange(int(year), int(month))[1]
 	return [date(int(year), int(month), day) for day in range(1, last_day + 1)]
-
-
-def _paired_date_keys(dates: list[date], weekday: int, paired_weekday: int) -> list[tuple[str, str]]:
-	date_set = set(dates)
-	pairs = []
-	for first in dates:
-		second = first + timedelta(days=1)
-		if first.weekday() == weekday and second in date_set and second.weekday() == paired_weekday:
-			pairs.append((first.isoformat(), second.isoformat()))
-	return pairs
-
-
-def _explicit_hard_rule_dates(rules: pd.DataFrame, hard_assignments: pd.DataFrame, dates: list[date]) -> dict[int, set[str]]:
-	allowed: dict[int, set[str]] = {}
-	for row in hard_assignments.itertuples():
-		allowed.setdefault(int(row.resident_id), set()).add(str(row.work_date))
-
-	hard_rules = rules[rules["priority"].str.lower() == "hard"] if not rules.empty else rules
-	for row in hard_rules.itertuples():
-		rule_type = str(row.rule_type).lower()
-		resident_id = int(row.resident_id)
-		target_count = int(row.target_count)
-		if rule_type == "weekday_count" and target_count > 0:
-			allowed.setdefault(resident_id, set()).update(d.isoformat() for d in dates if d.weekday() == int(row.weekday))
-		elif rule_type == "weekday_pair_count" and target_count > 0 and pd.notna(row.paired_weekday):
-			pair_dates = _paired_date_keys(dates, int(row.weekday), int(row.paired_weekday))
-			resident_dates = allowed.setdefault(resident_id, set())
-			for first, second in pair_dates:
-				resident_dates.add(first)
-				resident_dates.add(second)
-	return allowed
 
 
 def _add_distribution_objective(
@@ -491,17 +462,14 @@ def _validate_inputs(
 			if paired_weekday != (weekday + 1) % 7:
 				errors.append(f"{resident_name}'s paired weekday rule must use adjacent weekdays.")
 				continue
-			available_pairs = len(_paired_date_keys(dates, weekday, paired_weekday))
-			if target_count > available_pairs:
+			available_pairs = len(weekday_rule_groups(row, dates)[0])
+			if row.priority == "hard" and target_count > available_pairs:
 				errors.append(
 					f"{resident_name}'s rule target count {target_count} exceeds "
 					f"{available_pairs} available adjacent weekday pair(s)."
 				)
 
-	hard_assignments = requests[
-		(requests["priority"].str.lower() == "hard")
-		& (requests["request_type"].str.lower().isin({"assign", "prefer_work"}))
-	]
+	hard_assignments, hard_unavailable = hard_request_groups(requests)
 	if not hard_assignments.empty:
 		for work_date, group in hard_assignments.groupby("work_date"):
 			hard_work_count = group["resident_id"].astype(int).nunique()
@@ -524,10 +492,6 @@ def _validate_inputs(
 					f"exceeding max_shifts {int(matches.iloc[0])}."
 				)
 
-	hard_unavailable = requests[
-		(requests["priority"].str.lower() == "hard")
-		& (requests["request_type"].str.lower().isin(HARD_UNAVAILABLE_TYPES | {"prefer_off"}))
-	]
 	if not hard_assignments.empty and not hard_unavailable.empty:
 		conflicts = hard_assignments.merge(hard_unavailable, on=["resident_id", "work_date"], suffixes=("_assign", "_unavailable"))
 		for row in conflicts.itertuples():
@@ -541,7 +505,7 @@ def _validate_inputs(
 		& (rules["rule_type"].str.lower() == "away_rotation")
 	]
 	away_residents = set(hard_away_rules["resident_id"].astype(int).tolist()) if not hard_away_rules.empty else set()
-	hard_away_allowed_dates = _explicit_hard_rule_dates(rules, hard_assignments, dates)
+	hard_away_allowed_dates = explicit_hard_rule_dates(rules, hard_assignments, dates)
 	for work_date in valid_dates:
 		unavailable_residents = set(
 			hard_unavailable.loc[hard_unavailable["work_date"].astype(str) == work_date, "resident_id"].astype(int).tolist()

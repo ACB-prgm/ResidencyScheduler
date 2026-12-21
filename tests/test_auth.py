@@ -103,7 +103,7 @@ def test_access_control_permits_resident_email_case_insensitive(isolated_auth_db
 	assert auth.is_user_allowed({"email": "ada@example.COM"}, config)
 
 
-def test_access_control_permits_inactive_resident_email(isolated_auth_db):
+def test_access_control_denies_inactive_resident_email(isolated_auth_db):
 	_insert_resident_email("inactive@example.com", active=0)
 	config = auth.GoogleOAuthConfig(
 		client_id="client",
@@ -111,7 +111,7 @@ def test_access_control_permits_inactive_resident_email(isolated_auth_db):
 		redirect_uri="http://localhost:8501",
 	)
 
-	assert auth.is_user_allowed({"email": "inactive@example.com"}, config)
+	assert not auth.is_user_allowed({"email": "inactive@example.com"}, config)
 
 
 def test_access_control_rejects_non_resident_email(isolated_auth_db):
@@ -135,19 +135,13 @@ def test_access_control_rejects_blank_email(isolated_auth_db):
 	assert not auth.is_user_allowed({}, config)
 
 
-def test_access_control_reuses_boolean_until_roster_fingerprint_changes(monkeypatch):
-	stub = AuthStreamlitStub()
-	monkeypatch.setattr(auth, "st", stub)
-	snapshots = [
-		{"emails": ("resident@example.com",), "fingerprint": "version-1"},
-		{"emails": ("resident@example.com",), "fingerprint": "version-1"},
-		{"emails": (), "fingerprint": "version-2"},
-	]
-	monkeypatch.setattr(auth, "get_cached_resident_access_snapshot", lambda: snapshots.pop(0))
-
-	assert auth.is_user_allowed({"email": "resident@example.com"})
-	assert auth.is_user_allowed({"email": "resident@example.com"})
-	assert not auth.is_user_allowed({"email": "resident@example.com"})
+def test_access_control_observes_revocation_without_cache_clear(isolated_auth_db):
+	_insert_resident_email("resident@example.com", active=1)
+	profile = {"email": "resident@example.com"}
+	assert auth.is_user_allowed(profile)
+	with get_connection() as conn:
+		conn.execute("UPDATE residents SET active = 0")
+	assert not auth.is_user_allowed(profile)
 
 
 def test_current_identity_profile_reads_streamlit_oidc_user(monkeypatch):

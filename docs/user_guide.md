@@ -8,12 +8,15 @@ Each year-month has one schedule. Scheduling rules, generated assignments, manua
 
 ## Residents
 
+The administrator manages the roster, rules, schedules, and publishing. Residents can view schedules and manage their own availability.
+
 Residents are the people eligible for call scheduling.
 
 - `PGY level` is stored from 1 through 5.
 - Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category when possible.
 - Colors are used in the schedule calendar and must be unique.
-- Inactive residents are not used by the solver.
+- Inactive residents cannot sign in and are excluded from generation. Their records stay available to the administrator.
+- The monthly minimum adds a penalty when a resident falls short. The maximum is a hard limit.
 
 ## Availability and Preferences
 
@@ -78,16 +81,16 @@ The page shows:
 - Solver controls and recent run status
 - A read-only, color-coded calendar using the call shift's start date
 - Workload summary
-	- Month shows only the selected month, L3M shows the selected month plus the prior two months, and YTD shows January through the selected month. Only saved assignments contribute.
+	- Month shows only the selected month, L3M shows the selected month plus the prior two months, and Academic YTD counts from July 1 through the end of the selected month. For example, February 2027 includes July 2026 through February 2027. Only saved assignments contribute.
 	- Weekday means Monday through Thursday. Friday, Saturday, and Sunday are displayed separately.
 	- Monday-Thursday, Friday, Saturday, and Sunday counts are balanced independently after raw total shifts. Category-specific surplus from the prior three months also affects the schedule.
 	- Workload Points use Monday-Thursday = 1, Friday = 1.5, Saturday = 2, and Sunday = 1.5. This column summarizes the final mix; it is not a separate aggregate solver target.
-- Soft prefer-off violations
+- Soft time-off violations
 - Manual reassign and swap tools for unlocked assignments
 - ICS export
 - Google Calendar publishing
 
-Edit Assignment defaults to Swap; choose Reassign to change only one shift. Before saving, the form reports whether the proposed edit would assign someone on a prefer-off date or remove someone from a prefer-work date. Soft preference impacts remain allowed with a warning, while hard conflicts must be resolved. The optional hard assign setting creates dated hard assign requests that remain in effect on future solver runs.
+Edit Assignment defaults to Swap; choose Reassign to change only one shift. Before saving, the form reports whether the proposed edit would assign someone on a prefer-off date or remove someone from a prefer-work date. Soft preference impacts remain allowed with a warning. The app checks hard availability, required assignments, and hard scheduling rules before saving. The optional hard assign setting creates dated hard assign requests that remain in effect on future solver runs.
 
 ### Wiping a Local Schedule
 
@@ -97,9 +100,9 @@ Edit Assignment defaults to Swap; choose Reassign to change only one shift. Befo
 
 ICS export downloads a single calendar file named for the selected year-month call schedule.
 
-Google Calendar publishing writes the current month to a selected writable Google Calendar. Publishing deletes prior Residency Scheduler events for the selected month and calendar before inserting the current assignments. The app identifies its own events using private Google Calendar metadata, so it does not wipe unrelated calendar events.
+Google Calendar publishing writes the current month to a selected writable Google Calendar. Publishing checks that each night has the required residents, writes the current assignments, then removes superseded events. If an operation fails partway through, retry it to continue from the events already written. The app identifies its own events using private Google Calendar metadata, so it does not wipe unrelated calendar events.
 
-The selected Google Calendar is remembered as your default for future months. Google events are all-day events on the shift start date. Residents with saved email addresses are added as attendees and receive Google invitation/update emails. Use **Refresh Google Calendar status** to recheck the selected calendar. Use **Wipe Scheduler Events** when you need to remove app-generated events for the selected year-month without changing the local schedule or publishing a replacement.
+The selected Google Calendar is remembered as your default for future months. Google events are all-day events on the shift start date. Residents with saved email addresses are added as attendees. Google sends invitation and update emails only to attendees outside Google Calendar. Use **Refresh Google Calendar status** to recheck the selected calendar. Use **Wipe Scheduler Events** when you need to remove app-generated events for the selected year-month without changing the local schedule or publishing a replacement.
 
 ICS export is a one-time download, not a live sync. Its events use the 6:00 PM start and 7:00 AM next-day end times.
 

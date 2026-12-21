@@ -6,11 +6,12 @@ from urllib.parse import quote
 
 from residency_scheduler.auth import require_page_auth
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
-from residency_scheduler.cache import clear_all_data_caches, get_cached_residents
-from residency_scheduler.repository import save_residents
+from residency_scheduler.cache import clear_all_data_caches
+from residency_scheduler.db import get_database_url
+from residency_scheduler.repository import StaleRosterError, get_residents, save_residents
 from residency_scheduler.ui import flash_error, flash_success, render_page_header, render_user_guide
 
-require_page_auth()
+require_page_auth(administrator_only=True)
 
 def color_swatch_data_uri(color: str | None) -> str:
 	if not color:
@@ -55,15 +56,21 @@ render_user_guide(
 	- **Name:** the resident name shown in dropdowns, schedules, and calendar events.
 	- **PGY:** postgraduate year level from 1 through 5. Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category when feasible.
 	- **Min/Max:** optional monthly shift bounds. Min asks the solver to reach at least that many shifts; Max prevents assignments above the limit.
-	- **Email:** contact reference and app access control. Only residents with email addresses listed here can sign in and use the application.
+	- **Email:** contact reference and app access control. An active resident with a unique roster email can sign in.
 	- **Color/Swatch:** the color used for that resident in the schedule calendar. Colors must be unique.
-	- **Active:** inactive residents are kept for history but are not used for new schedules.
+	- **Active:** marking a resident inactive removes sign-in and scheduling access while preserving history.
 
 	Removing a resident row marks that resident inactive instead of deleting historical schedule data. Use **Save residents** after roster changes.
 	""",
 )
 
-existing = get_cached_residents(active_only=False)
+database_url = get_database_url()
+snapshot = st.session_state.get("resident_roster_snapshot")
+if snapshot is None or snapshot[0] != database_url:
+	snapshot = (database_url, get_residents())
+	st.session_state["resident_roster_snapshot"] = snapshot
+original = snapshot[1]
+existing = original.copy()
 active_existing = existing[existing["active"].astype(int) == 1] if not existing.empty else existing
 
 if existing.empty:
@@ -123,10 +130,14 @@ edited = st.data_editor(
 
 if st.button("Save residents", type="primary"):
 	try:
-		save_residents(_restore_hidden_ids(edited, existing))
+		save_residents(_restore_hidden_ids(edited, existing), original=original)
+	except StaleRosterError as exc:
+		st.session_state.pop("resident_roster_snapshot", None)
+		flash_error(str(exc))
 	except ValueError as exc:
 		flash_error(str(exc))
 	else:
+		st.session_state.pop("resident_roster_snapshot", None)
 		clear_all_data_caches()
 		flash_success("Residents saved.")
 	st.rerun()

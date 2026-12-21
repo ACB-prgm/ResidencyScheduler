@@ -29,7 +29,7 @@ redirect_uri = "https://huntingtonhealthresidencyscheduler.streamlit.app"
 token_encryption_key = "base64-url-safe-fernet-key"
 ```
 
-The deployed app can be public, but scheduler access is limited after Google sign-in to emails listed in the Residents table, plus `aaronbastian31@gmail.com`.
+The deployed app can be public, but scheduler access is limited after Google sign-in to unique emails of active residents, plus `aaronbastian31@gmail.com`.
 
 ## Google Cloud Console
 
@@ -72,4 +72,4 @@ The final command should print no real secrets or local database files.
 - Sign in with Google.
 - Confirm Home, Residents, Availability and Preferences, Scheduling Rules, and Generate Schedule load.
 - Generate or open a schedule and confirm Google Calendar publishing can list writable calendars.
-- Publish to a test calendar and confirm only Residency Scheduler events for the selected month are wiped/reloaded.
+- Publish a fully staffed month to a test calendar. Republish to check that there are no duplicate shifts. Change one assignment, publish again, and verify that the superseded event is removed while unrelated events remain. Wipe the test month and publish it again.

@@ -24,7 +24,7 @@ Information is used to:
 - Store schedule data in the configured database.
 - Publish generated call schedules to a selected Google Calendar.
 - Add assigned residents as attendees on Google Calendar events when their email address is present.
-- Maintain audit and troubleshooting data such as solver run status and app-generated Google Calendar event IDs.
+- Maintain audit and troubleshooting data such as solver run status and warnings.
 
 ## Google User Data
 

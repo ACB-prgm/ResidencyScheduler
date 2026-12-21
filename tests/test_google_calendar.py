@@ -1,5 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from datetime import date
+from threading import Event
+
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 import pandas as pd
 import pytest
 
@@ -10,12 +16,13 @@ from residency_scheduler.repository import (
 	get_or_create_schedule_period,
 	save_assignments,
 	save_residents,
-	update_assignment_google_event_id,
+	update_schedule_period_settings,
 )
 
 
 def auth_session() -> dict:
 	return {
+		"email": google.auth.ADMIN_EMAIL,
 		"token": {
 			"token": "access-token",
 			"refresh_token": "refresh-token",
@@ -130,128 +137,185 @@ def test_build_assignment_event_adds_resident_attendee_when_email_exists():
 	assert event["attendees"] == [{"email": "ada@example.com", "displayName": "Ada Smith"}]
 
 
-def test_publish_period_wipes_existing_events_and_stores_new_event_ids(isolated_google_db):
-	period_id = get_or_create_schedule_period(2026, 8, required_count=1)
-	save_assignments(
-		period_id,
-		[
-			{"work_date": "2026-08-01", "resident_id": 1},
-			{"work_date": "2026-08-02", "resident_id": 2},
-		],
-	)
-	assignments = get_assignments(period_id)
-	for row in assignments.itertuples():
-		update_assignment_google_event_id(int(row.id), f"old-{row.id}")
+def _august_schedule():
+	period_id = get_or_create_schedule_period(2026, 8)
+	save_assignments(period_id, [
+		{"work_date": date(2026, 8, day).isoformat(), "resident_id": 1 if day % 2 else 2}
+		for day in range(1, 32)
+	])
+	return period_id
 
-	service = FakeCalendarService(event_pages=[{"items": [{"id": "old-event"}]}])
 
-	result = google.publish_period_to_calendar(period_id, "calendar@example.org", auth_session(), service=service)
+def _old_event(event_id, period_id, year_month="2026-08", app=google.APP_NAME):
+	return {
+		"id": event_id,
+		"extendedProperties": {"private": {
+			"rs_app": app, "rs_period_id": str(period_id), "rs_year_month": year_month,
+		}},
+	}
 
-	updated = get_assignments(period_id).sort_values("work_date")
+
+def test_publish_writes_confirmed_replacements_before_deleting_only_superseded_events(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeBatchCalendarService(events=[
+		_old_event("old", period_id),
+		_old_event("other-app", period_id, app="other"),
+		_old_event("other-period", period_id + 1),
+		_old_event("other-month", period_id, year_month="2026-09"),
+	])
+
+	result = google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+
+	assert result.inserted_count == 31
 	assert result.deleted_count == 1
-	assert result.inserted_count == 2
-	assert service.deleted == [("calendar@example.org", "old-event")]
-	assert updated["google_event_id"].tolist() == ["created-1", "created-2"]
-	assert len(service.inserted) == 2
-	assert service.inserted[0][2] == "externalOnly"
-	assert service.inserted[0][1]["attendees"] == [{"email": "ada@example.com", "displayName": "Ada"}]
-	assert service.event_list_calls[0]["privateExtendedProperty"] == [
-		"rs_app=residency_scheduler",
-		f"rs_period_id={period_id}",
-		"rs_year_month=2026-08",
-	]
-
-
-def test_wipe_period_deletes_only_scheduler_events_and_clears_event_ids(isolated_google_db):
-	period_id = get_or_create_schedule_period(2026, 8, required_count=1)
-	save_assignments(
-		period_id,
-		[
-			{"work_date": "2026-08-01", "resident_id": 1},
-			{"work_date": "2026-08-02", "resident_id": 2},
-		],
-	)
-	for row in get_assignments(period_id).itertuples():
-		update_assignment_google_event_id(int(row.id), f"old-{row.id}")
-	service = FakeCalendarService(event_pages=[{"items": [{"id": "old-1"}, {"id": "old-2"}]}])
-
-	result = google.wipe_period_from_calendar(period_id, "calendar@example.org", auth_session(), service=service)
-
-	updated = get_assignments(period_id).sort_values("work_date")
-	assert result.deleted_count == 2
-	assert result.inserted_count == 0
-	assert service.deleted == [("calendar@example.org", "old-1"), ("calendar@example.org", "old-2")]
-	assert updated["google_event_id"].fillna("").tolist() == ["", ""]
-	assert service.event_list_calls[0]["privateExtendedProperty"] == [
-		"rs_app=residency_scheduler",
-		f"rs_period_id={period_id}",
-		"rs_year_month=2026-08",
-	]
-
-
-def test_find_existing_period_events_returns_matching_ids(isolated_google_db):
-	period_id = get_or_create_schedule_period(2026, 8, required_count=1)
-	service = FakeCalendarService(event_pages=[{"items": [{"id": "one"}, {"id": "two"}]}])
-
-	event_ids = google.find_existing_period_events(period_id, "calendar@example.org", auth_session(), service=service)
-
-	assert event_ids == ["one", "two"]
-
-
-def test_publish_period_batches_deletes_and_inserts_when_available(isolated_google_db):
-	period_id = get_or_create_schedule_period(2026, 8, required_count=1)
-	save_assignments(
-		period_id,
-		[
-			{"work_date": "2026-08-01", "resident_id": 1},
-			{"work_date": "2026-08-02", "resident_id": 2},
-		],
-	)
-	service = FakeBatchCalendarService(event_pages=[{"items": [{"id": "old-1"}, {"id": "old-2"}]}])
-
-	result = google.publish_period_to_calendar(period_id, "calendar@example.org", auth_session(), service=service)
-
-	updated = get_assignments(period_id).sort_values("work_date")
-	assert result.deleted_count == 2
-	assert result.inserted_count == 2
 	assert service.batch_execute_count == 2
-	assert service.deleted == [("calendar@example.org", "old-1"), ("calendar@example.org", "old-2")]
-	assert service.inserted[0][2] == "externalOnly"
-	assert updated["google_event_id"].tolist() == ["batch-created-1", "batch-created-2"]
+	assert service.actions == ["insert"] * 31 + ["delete"]
+	assert "old" not in service.live
+	assert {"other-app", "other-period", "other-month"}.issubset(service.live)
+	assert service.inserts[0]["attendees"] == [{"email": "ada@example.com", "displayName": "Ada"}]
+	assert service.event_list_calls[0]["privateExtendedProperty"] == ["rs_year_month=2026-08"]
+	assert service.send_updates == ["externalOnly"] * 31
 
 
-def test_publish_period_uses_provided_existing_event_ids_without_listing(isolated_google_db):
-	period_id = get_or_create_schedule_period(2026, 8, required_count=1)
-	save_assignments(
-		period_id,
-		[
-			{"work_date": "2026-08-01", "resident_id": 1},
-			{"work_date": "2026-08-02", "resident_id": 2},
-		],
-	)
-	service = FakeCalendarService()
-
-	result = google.publish_period_to_calendar(
-		period_id,
-		"calendar@example.org",
-		auth_session(),
-		service=service,
-		existing_event_ids=["old-1", "old-2"],
-	)
-
-	assert result.deleted_count == 2
-	assert result.inserted_count == 2
+def test_publish_checks_current_coverage_and_replacement_confirmation(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeCalendarService(events=[_old_event("other-session-publish", period_id)])
+	update_schedule_period_settings(period_id, required_count=2)
+	with pytest.raises(ValueError, match="required staffing"):
+		google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
 	assert service.event_list_calls == []
-	assert service.deleted == [("calendar@example.org", "old-1"), ("calendar@example.org", "old-2")]
+	assert service.actions == []
+
+	update_schedule_period_settings(period_id, required_count=1)
+	with pytest.raises(ValueError, match="confirm replacement"):
+		google.publish_period_to_calendar(period_id, "call", auth_session(), service=service, confirm_replace=False)
+	assert list(service.live) == ["other-session-publish"]
+	assert service.actions == []
+
+
+def test_publish_retry_after_partial_insert_and_cleanup_failures(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeBatchCalendarService(events=[_old_event("old-one", period_id), _old_event("old-two", period_id)])
+	service.fail_insert_on = 2
+	with pytest.raises(RuntimeError, match="Retry publishing"):
+		google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	assert service.actions.count("delete") == 0
+	assert len(service.live) == 32
+
+	service.fail_delete_id = "old-two"
+	with pytest.raises(RuntimeError, match="cleanup was incomplete"):
+		google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	assert len(service.inserts) == 31
+	assert "old-one" not in service.live
+	assert "old-two" in service.live
+
+	result = google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	assert result.inserted_count == 0
+	assert result.deleted_count == 1
+	assert len(service.live) == 31
+	assert len(service.inserts) == 31
+
+
+def test_publish_retry_can_confirm_an_already_created_event_by_id(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeBatchCalendarService()
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	first_event = next(iter(service.live))
+	service.event_pages = [{"items": [event for event in service.live.values() if event["id"] != first_event]}]
+
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+
+	assert service.insert_attempts == 32
+	assert len(service.inserts) == 31
+	assert len(service.live) == 31
+
+
+def test_publish_notifies_only_external_guests_when_repairing_events(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeCalendarService()
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	edited, cancelled = list(service.live.values())[:2]
+	original_summary = edited["summary"]
+	edited["summary"] = "Changed outside the scheduler"
+	cancelled["status"] = "cancelled"
+	service.send_updates.clear()
+
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+
+	assert edited["summary"] == original_summary
+	assert cancelled["status"] == "confirmed"
+	assert service.send_updates == ["externalOnly", "externalOnly"]
+
+
+def test_wipe_then_republish_uses_fresh_ids_without_touching_other_events(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeCalendarService(events=[{"id": "unrelated"}])
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	first_ids = set(service.live) - {"unrelated"}
+
+	result = google.wipe_period_from_calendar(period_id, "call", auth_session(), service=service)
+
+	assert result.deleted_count == 31
+	assert set(service.live) == {"unrelated"}
+	assert len(get_assignments(period_id)) == 31
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	assert len(service.live) == 32
+	assert first_ids.isdisjoint(service.live)
+
+
+def test_find_existing_events_checks_ownership_and_follows_pages(isolated_google_db):
+	period_id = get_or_create_schedule_period(2026, 8)
+	service = FakeCalendarService(event_pages=[
+		{"items": [_old_event("one", period_id), {"id": "unrelated"}], "nextPageToken": "more"},
+		{"items": [_old_event("two", period_id), _old_event("elsewhere", period_id + 1)]},
+	])
+	assert google.find_existing_period_events(period_id, "call", auth_session(), service=service) == ["one", "two"]
+	assert service.event_list_calls[-1]["pageToken"] == "more"
+
+
+def test_publish_and_wipe_are_serialized_across_local_connections(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeCalendarService()
+	service.first_insert_started = Event()
+	service.release_first_insert = Event()
+	with ThreadPoolExecutor(max_workers=2) as pool:
+		publish = pool.submit(google.publish_period_to_calendar, period_id, "call", auth_session(), service)
+		try:
+			assert service.first_insert_started.wait(2)
+			wipe = pool.submit(google.wipe_period_from_calendar, period_id, "call", auth_session(), service)
+			with pytest.raises(TimeoutError):
+				wipe.result(timeout=0.1)
+		finally:
+			service.release_first_insert.set()
+		assert publish.result(timeout=3).inserted_count == 31
+		assert wipe.result(timeout=3).deleted_count == 31
+	assert not service.live
+
+
+def test_only_administrator_may_change_remote_schedule(isolated_google_db):
+	period_id = get_or_create_schedule_period(2026, 8)
+	service = FakeCalendarService()
+	for action in (google.publish_period_to_calendar, google.wipe_period_from_calendar):
+		with pytest.raises(PermissionError):
+			action(period_id, "call", {"email": "ada@example.com"}, service=service)
+	assert not service.event_list_calls
 
 
 class FakeCalendarService:
-	def __init__(self, calendar_pages=None, event_pages=None):
+	def __init__(self, calendar_pages=None, events=None, event_pages=None):
 		self.calendar_pages = calendar_pages or []
 		self.event_pages = event_pages or []
-		self.deleted = []
-		self.inserted = []
+		self.live = {event["id"]: event for event in events or []}
+		self.deleted = set()
+		self.inserts = []
+		self.actions = []
 		self.event_list_calls = []
+		self.send_updates = []
+		self.insert_attempts = 0
+		self.fail_insert_on = None
+		self.fail_delete_id = None
+		self.first_insert_started = None
+		self.release_first_insert = None
 
 	def calendarList(self):
 		return FakeCalendarListResource(self)
@@ -261,9 +325,7 @@ class FakeCalendarService:
 
 
 class FakeBatchCalendarService(FakeCalendarService):
-	def __init__(self, calendar_pages=None, event_pages=None):
-		super().__init__(calendar_pages=calendar_pages, event_pages=event_pages)
-		self.batch_execute_count = 0
+	batch_execute_count = 0
 
 	def new_batch_http_request(self, callback):
 		return FakeBatchRequest(self, callback)
@@ -274,7 +336,7 @@ class FakeCalendarListResource:
 		self.service = service
 
 	def list(self, **_kwargs):
-		return FakeRequest(self.service.calendar_pages.pop(0) if self.service.calendar_pages else {"items": []})
+		return FakeRequest(lambda: self.service.calendar_pages.pop(0))
 
 
 class FakeEventsResource:
@@ -283,46 +345,53 @@ class FakeEventsResource:
 
 	def list(self, **kwargs):
 		self.service.event_list_calls.append(kwargs)
-		return FakeRequest(self.service.event_pages.pop(0) if self.service.event_pages else {"items": []})
+		return FakeRequest(lambda: self.service.event_pages.pop(0) if self.service.event_pages else {
+			"items": list(self.service.live.values()),
+		})
+
+	def get(self, calendarId, eventId):
+		return FakeRequest(lambda: self.service.live[eventId])
 
 	def delete(self, calendarId, eventId):
-		return FakeGoogleRequest(self.service, "delete", calendarId=calendarId, eventId=eventId)
+		def execute():
+			if self.service.fail_delete_id == eventId:
+				self.service.fail_delete_id = None
+				raise RuntimeError("fake delete failed")
+			self.service.actions.append("delete")
+			self.service.deleted.add(eventId)
+			del self.service.live[eventId]
+			return {}
+		return FakeRequest(execute)
 
 	def insert(self, calendarId, body, sendUpdates=None):
-		return FakeGoogleRequest(self.service, "insert", calendarId=calendarId, body=body, sendUpdates=sendUpdates)
+		def execute():
+			self.service.insert_attempts += 1
+			if self.service.first_insert_started is not None and self.service.insert_attempts == 1:
+				self.service.first_insert_started.set()
+				assert self.service.release_first_insert.wait(3)
+			if self.service.fail_insert_on == self.service.insert_attempts:
+				raise RuntimeError("fake insert failed")
+			event_id = body["id"]
+			if event_id in self.service.live or event_id in self.service.deleted:
+				raise HttpError(Response({"status": "409"}), b"ID already exists")
+			self.service.actions.append("insert")
+			self.service.inserts.append(body)
+			self.service.send_updates.append(sendUpdates)
+			self.service.live[event_id] = body
+			return body
+		return FakeRequest(execute)
+
+	def patch(self, calendarId, eventId, body, sendUpdates=None):
+		def execute():
+			self.service.send_updates.append(sendUpdates)
+			self.service.live[eventId].update(body)
+			return self.service.live[eventId]
+		return FakeRequest(execute)
 
 
 class FakeRequest:
-	def __init__(self, response):
-		self.response = response
-
-	def execute(self):
-		return self.response
-
-
-class FakeGoogleRequest:
-	def __init__(self, service, action, **kwargs):
-		self.service = service
-		self.action = action
-		self.kwargs = kwargs
-
-	def execute(self):
-		if self.action == "delete":
-			self.service.deleted.append((self.kwargs["calendarId"], self.kwargs["eventId"]))
-			return {}
-		if self.action == "insert":
-			self.service.inserted.append((self.kwargs["calendarId"], self.kwargs["body"], self.kwargs.get("sendUpdates")))
-			return {"id": f"created-{len(self.service.inserted)}"}
-		return {}
-
-	def batch_execute(self):
-		if self.action == "delete":
-			self.service.deleted.append((self.kwargs["calendarId"], self.kwargs["eventId"]))
-			return {}
-		if self.action == "insert":
-			self.service.inserted.append((self.kwargs["calendarId"], self.kwargs["body"], self.kwargs.get("sendUpdates")))
-			return {"id": f"batch-created-{len(self.service.inserted)}"}
-		return {}
+	def __init__(self, execute):
+		self.execute = execute
 
 
 class FakeBatchRequest:
@@ -331,16 +400,18 @@ class FakeBatchRequest:
 		self.callback = callback
 		self.requests = []
 
-	def add(self, request, request_id=None, callback=None):
-		self.requests.append((request, request_id, callback))
+	def add(self, request, request_id):
+		self.requests.append((request, request_id))
 
 	def execute(self):
 		self.service.batch_execute_count += 1
-		for request, request_id, per_request_callback in self.requests:
-			response = request.batch_execute()
-			active_callback = per_request_callback or self.callback
-			if active_callback:
-				active_callback(request_id, response, None)
+		for request, request_id in self.requests:
+			try:
+				response = request.execute()
+			except Exception as exc:
+				self.callback(request_id, None, exc)
+			else:
+				self.callback(request_id, response, None)
 
 
 @pytest.fixture

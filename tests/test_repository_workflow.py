@@ -6,6 +6,7 @@ import pytest
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
 from residency_scheduler.db import get_connection, init_db
 from residency_scheduler.repository import (
+	StaleRosterError,
 	create_recurring_preference,
 	create_schedule_rule,
 	create_schedule_request,
@@ -196,6 +197,27 @@ def test_recurring_schema_initialization_is_non_destructive(isolated_db):
 	assert "recurring_preferences" in tables
 	assert row["priority"] == "hard"
 	assert row["reason"] == "Existing"
+
+
+def test_legacy_period_migration_preserves_schedule_during_color_backfill(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}]))
+	period_id = get_or_create_schedule_period(2026, 9)
+	save_assignments(period_id, [{"work_date": "2026-09-01", "resident_id": 1}])
+	create_schedule_rule(period_id, 1, "away_rotation")
+	record_solver_run(period_id, "FEASIBLE", 0, [])
+	with get_connection() as conn:
+		conn.execute("ALTER TABLE schedule_periods ADD COLUMN draft_name TEXT")
+		conn.execute("UPDATE residents SET color = NULL")
+
+	for _ in range(2):
+		init_db()
+		assert get_assignments(period_id)["resident_id"].tolist() == [1]
+		assert get_schedule_rules(period_id)["rule_type"].tolist() == ["away_rotation"]
+		assert get_schedule_runs(period_id)["solver_status"].tolist() == ["FEASIBLE"]
+		assert get_residents().iloc[0]["color"]
+		with get_connection() as conn:
+			assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+			assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_recurring_preference_crud_and_soft_priority(isolated_db):
@@ -934,7 +956,7 @@ def test_workload_summary_counts_shift_categories_and_points(isolated_db):
 	assert float(ben["workload_points"]) == 2.0
 
 
-def test_workload_summary_scope_supports_l3m_and_ytd(isolated_db):
+def test_workload_summary_scope_supports_l3m_and_academic_ytd(isolated_db):
 	save_residents(
 		pd.DataFrame(
 			[
@@ -956,13 +978,87 @@ def test_workload_summary_scope_supports_l3m_and_ytd(isolated_db):
 
 	month = get_workload_summary_for_scope(august_id, "Month")
 	l3m = get_workload_summary_for_scope(august_id, "L3M")
-	ytd = get_workload_summary_for_scope(august_id, "YTD")
+	next_january_id = get_or_create_schedule_period(2027, 1)
+	save_assignments(next_january_id, [{"work_date": "2027-01-01", "resident_id": 2}])
+	academic_ytd = get_workload_summary_for_scope(august_id, "Academic YTD")
+	assert get_workload_summary_for_scope(june_id, "Academic YTD")["total_shifts"].sum() == 3
+	assert get_workload_summary_for_scope(july_id, "Academic YTD")["total_shifts"].sum() == 1
+	assert get_workload_summary_for_scope(next_january_id, "Academic YTD")["total_shifts"].sum() == 3
 
 	assert int(month["total_shifts"].sum()) == 1
 	assert int(l3m["total_shifts"].sum()) == 3
-	assert int(ytd["total_shifts"].sum()) == 5
+	assert int(academic_ytd["total_shifts"].sum()) == 2
 	assert float(month["workload_points"].sum()) == 1.5
 	assert float(l3m["workload_points"].sum()) == 4.0
-	assert float(ytd["workload_points"].sum()) == 7.0
+	assert float(academic_ytd["workload_points"].sum()) == 2.5
 	assert int(l3m.loc[l3m["resident_name"] == "Ada", "total_shifts"].iloc[0]) == 1
 	assert int(l3m.loc[l3m["resident_name"] == "Ben", "total_shifts"].iloc[0]) == 2
+
+
+def test_resident_availability_mutations_require_ownership(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}]))
+	request_id = create_schedule_request(2, "2026-09-01", "2026-09-01", "vacation", "hard")
+	preference_id = create_recurring_preference(2, "prefer_off", 0, "2026-09-01")
+
+	with pytest.raises(ValueError):
+		update_schedule_request(request_id, 1, "2026-09-01", "2026-09-01", "prefer_off", "soft", owner_id=1)
+	with pytest.raises(ValueError):
+		delete_schedule_request(request_id, owner_id=1)
+	with pytest.raises(ValueError):
+		update_recurring_preference(preference_id, 1, "prefer_work", 0, "2026-09-01", owner_id=1)
+	with pytest.raises(ValueError):
+		delete_recurring_preference(preference_id, owner_id=1)
+	with pytest.raises(ValueError, match="Only the administrator"):
+		create_schedule_request(1, "2026-09-01", "2026-09-01", "assign", "hard", owner_id=1)
+
+	delete_schedule_request(request_id, owner_id=2)
+	delete_recurring_preference(preference_id, owner_id=2)
+
+
+def test_stale_roster_save_preserves_a_new_resident(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}]))
+	original = get_residents()
+	save_residents(pd.concat([original, pd.DataFrame([{"name": "Ben"}])], ignore_index=True))
+
+	with pytest.raises(StaleRosterError):
+		save_residents(original.assign(name="Ada Updated"), original=original)
+
+	assert get_residents(active_only=True)["name"].tolist() == ["Ada", "Ben"]
+
+
+def test_manual_edit_checks_hard_rules_for_both_residents(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}]))
+	period_id = get_or_create_schedule_period(2026, 9)
+	save_assignments(period_id, [
+		{"work_date": "2026-09-04", "resident_id": 1},
+		{"work_date": "2026-09-05", "resident_id": 1},
+		{"work_date": "2026-09-06", "resident_id": 2},
+	])
+	create_schedule_rule(period_id, 1, "weekday_pair_count", 4, 5, 1)
+	create_schedule_rule(period_id, 2, "away_rotation")
+	create_schedule_request(2, "2026-09-06", "2026-09-06", "assign", "hard")
+	first, _, last = get_assignments(period_id)["id"].tolist()
+
+	with pytest.raises(ValueError, match="hard weekday"):
+		update_assignment_resident(first, 2)
+	with pytest.raises(ValueError, match="required assignment"):
+		update_assignment_resident(last, 1)
+	assert get_assignments(period_id)["resident_id"].tolist() == [1, 1, 2]
+
+
+def test_swap_validates_away_rotation_and_rejects_same_night(isolated_db):
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}, {"name": "Cam"}]))
+	period_id = get_or_create_schedule_period(2026, 9, required_count=2)
+	save_assignments(period_id, [
+		{"work_date": "2026-09-04", "resident_id": 1},
+		{"work_date": "2026-09-04", "resident_id": 2},
+		{"work_date": "2026-09-05", "resident_id": 3},
+	])
+	create_schedule_rule(period_id, 1, "away_rotation")
+	first, second, third = get_assignments(period_id)["id"].tolist()
+
+	with pytest.raises(ValueError, match="different nights"):
+		swap_assignment_residents(first, second)
+	with pytest.raises(ValueError, match="hard away rotation"):
+		swap_assignment_residents(first, third)
+	assert get_assignments(period_id)["resident_id"].tolist() == [1, 2, 3]

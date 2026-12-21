@@ -4,11 +4,15 @@ from collections import Counter
 
 import pandas as pd
 import pytest
+from ortools.sat.python import cp_model
 
 from residency_scheduler.db import get_connection, init_db
 from residency_scheduler.repository import (
 	create_recurring_preference,
 	create_schedule_request,
+	create_schedule_rule,
+	get_residents,
+	get_schedule_rules,
 	get_or_create_schedule_period,
 	get_assignments,
 	get_expanded_schedule_requests,
@@ -17,6 +21,7 @@ from residency_scheduler.repository import (
 	replace_schedule_requests,
 	replace_schedule_rules,
 	save_residents,
+	update_assignment_resident,
 )
 from residency_scheduler.solver import solve_period
 from residency_scheduler.shift_categories import shift_category_for_weekday
@@ -811,3 +816,70 @@ def test_pair_rule_impossible_target_is_invalid_input(isolated_db):
 	assert any("available adjacent weekday pair" in warning for warning in result.warnings)
 	assert any("City Hope" in warning for warning in result.warnings)
 	assert all("resident_id" not in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize("change", ["hard request", "manual edit"])
+def test_solver_does_not_replace_schedule_after_an_intervening_write(isolated_db, monkeypatch, change):
+	add_residents(["Ada", "Ben"], max_shifts=31)
+	period_id = get_or_create_schedule_period(2026, 2)
+	save_assignments(period_id, [{"work_date": "2026-02-01", "resident_id": 1}])
+	assignment_id = int(get_assignments(period_id).iloc[0]["id"])
+	original_solve = cp_model.CpSolver.Solve
+
+	def solve_after_intervening_write(self, model):
+		if change == "hard request":
+			create_schedule_request(1, "2026-02-02", "2026-02-02", "unavailable", "hard")
+		else:
+			update_assignment_resident(assignment_id, 2)
+		return original_solve(self, model)
+
+	monkeypatch.setattr(cp_model.CpSolver, "Solve", solve_after_intervening_write)
+	result = solve_period(period_id, random_seed=1)
+
+	assert result.status == "STALE_INPUT"
+	assert result.assignments == []
+	assert get_assignments(period_id)["id"].tolist() == [assignment_id]
+	assert get_assignments(period_id)["resident_id"].tolist() == [1 if change == "hard request" else 2]
+
+
+@pytest.mark.parametrize(("rule_type", "paired_weekday"), [("weekday_count", None), ("weekday_pair_count", 1)])
+def test_impossible_soft_weekday_targets_never_block_generation(isolated_db, rule_type, paired_weekday):
+	add_residents(["Ada"], max_shifts=31)
+	period_id = get_or_create_schedule_period(2026, 2)
+	create_schedule_rule(period_id, 1, rule_type, 0, paired_weekday, 9, "soft")
+	assert len(solve_period(period_id, random_seed=1).assignments) == 28
+
+
+def test_inactive_resident_rules_stay_visible_without_blocking_generation(isolated_db):
+	add_residents(["Ada", "Ben"], max_shifts=31)
+	period_id = get_or_create_schedule_period(2026, 2)
+	create_schedule_rule(period_id, 1, "weekday_count", 0, target_count=1)
+	roster = get_residents()
+	roster.loc[roster["name"] == "Ada", "active"] = 0
+	save_residents(roster)
+
+	assert len(solve_period(period_id, random_seed=1).assignments) == 28
+	assert get_schedule_rules(period_id)["resident_id"].tolist() == [1]
+
+
+def test_minimum_shifts_can_change_the_workload_balance(isolated_db):
+	add_residents(["Ada", "Ben"], max_shifts=31)
+	period_id = get_or_create_schedule_period(2026, 2)
+	roster = get_residents()
+	roster.loc[roster["name"] == "Ada", "min_shifts"] = 16
+	save_residents(roster)
+
+	result = solve_period(period_id, random_seed=1)
+	assert sum(assignment["resident_id"] == 1 for assignment in result.assignments) >= 16
+
+
+def test_soft_time_off_applies_a_penalty_and_appears_in_review(isolated_db):
+	add_residents(["Ada"], max_shifts=31)
+	period_id = get_or_create_schedule_period(2026, 2)
+	before = solve_period(period_id, random_seed=1).objective_score
+	create_schedule_request(1, "2026-02-01", "2026-02-01", "unavailable", "soft")
+
+	after = solve_period(period_id, random_seed=1)
+	assert len(after.assignments) == 28
+	assert after.objective_score > before
+	assert get_preference_violations(period_id)["request_type"].tolist() == ["unavailable"]

@@ -109,9 +109,9 @@ redirect_uri = "https://huntingtonhealthresidencyscheduler.streamlit.app"
 token_encryption_key = "base64-url-safe-fernet-key"
 ```
 
-For local development, use the same sections with `auth.redirect_uri = "http://localhost:8501/oauth2callback"` and `google.redirect_uri = "http://localhost:8501"`. Authenticated user details are cached in the Streamlit session, and roster authorization is served from an in-memory snapshot rather than querying Neon on every rerun. New browser sessions use Streamlit's OIDC cookie to identify the user, restore the encrypted Calendar token from Neon, refresh it when needed, and request Calendar authorization only when no usable refresh token remains.
+For local development, use the same sections with `auth.redirect_uri = "http://localhost:8501/oauth2callback"` and `google.redirect_uri = "http://localhost:8501"`. Authenticated user details are cached in the Streamlit session, and roster authorization is checked against the current database. New browser sessions use Streamlit's OIDC cookie to identify the user, restore the encrypted Calendar token from Neon, refresh it when needed, and request Calendar authorization only when no usable refresh token remains.
 
-Access is limited to Google accounts whose email appears in the Residents table, plus the administrator account `aaronbastian31@gmail.com`. Residents without email addresses cannot sign in.
+An active resident with a unique roster email can sign in, view schedules, and manage their own availability. The administrator account `aaronbastian31@gmail.com` manages the roster, hard assignments, rules, generation, and publishing. Deactivating a resident removes their access and preserves their history.
 
 Add these Google Calendar API scopes to the OAuth consent screen:
 
@@ -150,7 +150,8 @@ Soft objective weights:
 - Previous 3 calendar months discourage repeating surplus total shifts or surplus shifts in the same day category for the same resident.
 - Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category where feasible.
 - Equal-cost leftover assignments use fresh random tie-breaking on each generate run.
-- Prefer-off violation: 100
+- Soft time-off violation: 100
+- Monthly minimum shortfall: 25,000 per shift below the target
 - Prefer-work miss: 10
 - Back-to-back shift: 40
 - Soft weekday-count and adjacent-pair deviation: 60
@@ -162,7 +163,7 @@ The solver validates common infeasible inputs before solving and records each ru
 The Generate Schedule page provides a downloadable call-schedule `.ics` file and a Google Calendar publish workflow.
 
 - ICS exports use stable assignment-based UIDs and calendar names such as `2026-08-call-schedule`.
-- Google Calendar publishing wipes prior Residency Scheduler events for the selected month/calendar, then inserts the current assignments.
+- Google Calendar publishing checks coverage, writes the current assignments, then removes superseded scheduler events for the selected month and calendar. Retry an interrupted publish to finish without duplicating successful writes.
 - Published Google events include private extended properties identifying the app, schedule month, period ID, and assignment ID.
 
 See `.env.example` for optional local configuration.
