@@ -1,5 +1,3 @@
-# Residency Scheduler
-
 ## Purpose
 Huntington Health Residency Scheduler is a scheduling tool for creating, reviewing, and publishing residency call schedules to Google Calendar.
 
@@ -7,3 +5,7 @@ Huntington Health Residency Scheduler is a scheduling tool for creating, reviewi
 - [Privacy Policy](privacy.md)
 - [Terms of Service](terms.md)
 - [Launch App](https://huntingtonhealthresidencyscheduler.streamlit.app)
+
+## Devloper / Owner Information
+- Name: Aaron Bastian
+- Contact: aaronbastian31@gmail.com

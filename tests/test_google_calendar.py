@@ -174,7 +174,7 @@ def test_publish_writes_confirmed_replacements_before_deleting_only_superseded_e
 	assert {"other-app", "other-period", "other-month"}.issubset(service.live)
 	assert service.inserts[0]["attendees"] == [{"email": "ada@example.com", "displayName": "Ada"}]
 	assert service.event_list_calls[0]["privateExtendedProperty"] == ["rs_year_month=2026-08"]
-	assert service.send_updates == ["all"] * 31
+	assert service.send_updates == ["externalOnly"] * 31
 
 
 def test_publish_checks_current_coverage_and_replacement_confirmation(isolated_google_db):
@@ -228,6 +228,23 @@ def test_publish_retry_can_confirm_an_already_created_event_by_id(isolated_googl
 	assert service.insert_attempts == 32
 	assert len(service.inserts) == 31
 	assert len(service.live) == 31
+
+
+def test_publish_notifies_only_external_guests_when_repairing_events(isolated_google_db):
+	period_id = _august_schedule()
+	service = FakeCalendarService()
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	edited, cancelled = list(service.live.values())[:2]
+	original_summary = edited["summary"]
+	edited["summary"] = "Changed outside the scheduler"
+	cancelled["status"] = "cancelled"
+	service.send_updates.clear()
+
+	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+
+	assert edited["summary"] == original_summary
+	assert cancelled["status"] == "confirmed"
+	assert service.send_updates == ["externalOnly", "externalOnly"]
 
 
 def test_wipe_then_republish_uses_fresh_ids_without_touching_other_events(isolated_google_db):
@@ -366,6 +383,7 @@ class FakeEventsResource:
 
 	def patch(self, calendarId, eventId, body, sendUpdates=None):
 		def execute():
+			self.service.send_updates.append(sendUpdates)
 			self.service.live[eventId].update(body)
 			return self.service.live[eventId]
 		return FakeRequest(execute)

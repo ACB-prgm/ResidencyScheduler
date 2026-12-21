@@ -102,7 +102,7 @@ ICS export downloads a single calendar file named for the selected year-month ca
 
 Google Calendar publishing writes the current month to a selected writable Google Calendar. Publishing checks that each night has the required residents, writes the current assignments, then removes superseded events. If an operation fails partway through, retry it to continue from the events already written. The app identifies its own events using private Google Calendar metadata, so it does not wipe unrelated calendar events.
 
-The selected Google Calendar is remembered as your default for future months. Google events are all-day events on the shift start date. Residents with saved email addresses are added as attendees and receive Google invitation/update emails. Use **Refresh Google Calendar status** to recheck the selected calendar. Use **Wipe Scheduler Events** when you need to remove app-generated events for the selected year-month without changing the local schedule or publishing a replacement.
+The selected Google Calendar is remembered as your default for future months. Google events are all-day events on the shift start date. Residents with saved email addresses are added as attendees. Google sends invitation and update emails only to attendees outside Google Calendar. Use **Refresh Google Calendar status** to recheck the selected calendar. Use **Wipe Scheduler Events** when you need to remove app-generated events for the selected year-month without changing the local schedule or publishing a replacement.
 
 ICS export is a one-time download, not a live sync. Its events use the 6:00 PM start and 7:00 AM next-day end times.
 

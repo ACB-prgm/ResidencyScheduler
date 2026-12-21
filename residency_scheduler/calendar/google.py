@@ -259,10 +259,10 @@ def _write_assignment_events(service, calendar_id: str, desired: dict, existing:
 	requests = {}
 	for event_id, event in desired.items():
 		if event_id not in existing:
-			requests[event_id] = events.insert(calendarId=calendar_id, body={**event, "id": event_id}, sendUpdates="all")
+			requests[event_id] = events.insert(calendarId=calendar_id, body={**event, "id": event_id}, sendUpdates="externalOnly")
 		elif not _matches_event(existing[event_id], event):
 			body = {**event, "attendees": event.get("attendees", [])}
-			requests[event_id] = events.patch(calendarId=calendar_id, eventId=event_id, body=body, sendUpdates="all")
+			requests[event_id] = events.patch(calendarId=calendar_id, eventId=event_id, body=body, sendUpdates="externalOnly")
 
 	results = _execute_event_requests(service, requests)
 	for event_id in requests:
@@ -274,7 +274,7 @@ def _write_assignment_events(service, calendar_id: str, desired: dict, existing:
 					error = None
 				elif response.get("status") == "cancelled":
 					body = {**desired[event_id], "status": "confirmed"}
-					response = events.patch(calendarId=calendar_id, eventId=event_id, body=body, sendUpdates="all").execute()
+					response = events.patch(calendarId=calendar_id, eventId=event_id, body=body, sendUpdates="externalOnly").execute()
 					error = None
 			except HttpError as exc:
 				error = exc
