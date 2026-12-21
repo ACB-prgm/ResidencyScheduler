@@ -1504,10 +1504,11 @@ def get_workload_summary_for_scope(period_id: int, scope: str) -> pd.DataFrame:
 	elif scope_key == "l3m":
 		selected_month = date(int(period["year"]), int(period["month"]), 1)
 		start_date = _previous_month(_previous_month(selected_month))
-	elif scope_key == "ytd":
-		start_date = date(int(period["year"]), 1, 1)
+	elif scope_key in {"academic ytd", "ytd"}:
+		year = int(period["year"])
+		start_date = date(year - int(period["month"] < 7), 7, 1)
 	else:
-		raise ValueError("Workload scope must be Month, L3M, or YTD.")
+		raise ValueError("Workload scope must be Month, L3M, or Academic YTD.")
 
 	assignments = read_sql(
 		"""

@@ -154,7 +154,7 @@ render_user_guide(
 	### Review and edit
 	- **Calendar** shows one color-coded, all-day display entry on each call shift's start date. It is read-only; use Edit Assignment for changes.
 	- **Workload summary** shows total shifts, Monday-Thursday weekday shifts, Friday shifts, Saturday shifts, Sunday shifts, informational workload points, hard assigned shifts, and manual shifts by resident.
-	  - **Month** uses the selected month, **L3M** uses the selected month plus the prior two months, and **YTD** uses January through the selected month. Only months with saved assignments contribute.
+	  - **Month** uses the selected month, **L3M** uses the selected month plus the prior two months, and **Academic YTD** uses July through the selected month of the July–June academic year. Only months with saved assignments contribute.
 	  - Raw total shifts are balanced first. Within that constraint, the solver independently balances each resident's Monday-Thursday, Friday, Saturday, and Sunday counts, including category-specific surplus from the prior three months.
 	  - Category values are configurable: Monday-Thursday = 1 point, Friday = 1.5 points, Saturday = 2 points, and Sunday = 1.5 points. They make a Saturday-count imbalance more costly than a Friday/Sunday or weekday imbalance. **Workload Points** displays the resulting mix for comparison; the solver does not optimize the aggregate point total.
 	- **Preference violations** lists soft prefer-off requests that received an assignment. Hard requests cannot appear as violations because they are mandatory.
@@ -230,7 +230,7 @@ if not assignments.empty:
 	st.markdown("### Workload summary")
 	workload_range = st.radio(
 		"Workload range",
-		["Month", "L3M", "YTD"],
+		["Month", "L3M", "Academic YTD"],
 		horizontal=True,
 		label_visibility="collapsed",
 		key=f"workload_range_{period_id}",

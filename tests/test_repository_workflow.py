@@ -955,7 +955,7 @@ def test_workload_summary_counts_shift_categories_and_points(isolated_db):
 	assert float(ben["workload_points"]) == 2.0
 
 
-def test_workload_summary_scope_supports_l3m_and_ytd(isolated_db):
+def test_workload_summary_scope_supports_l3m_and_academic_ytd(isolated_db):
 	save_residents(
 		pd.DataFrame(
 			[
@@ -977,13 +977,18 @@ def test_workload_summary_scope_supports_l3m_and_ytd(isolated_db):
 
 	month = get_workload_summary_for_scope(august_id, "Month")
 	l3m = get_workload_summary_for_scope(august_id, "L3M")
-	ytd = get_workload_summary_for_scope(august_id, "YTD")
+	next_january_id = get_or_create_schedule_period(2027, 1)
+	save_assignments(next_january_id, [{"work_date": "2027-01-01", "resident_id": 2}])
+	academic_ytd = get_workload_summary_for_scope(august_id, "Academic YTD")
+	assert get_workload_summary_for_scope(june_id, "Academic YTD")["total_shifts"].sum() == 3
+	assert get_workload_summary_for_scope(july_id, "Academic YTD")["total_shifts"].sum() == 1
+	assert get_workload_summary_for_scope(next_january_id, "Academic YTD")["total_shifts"].sum() == 3
 
 	assert int(month["total_shifts"].sum()) == 1
 	assert int(l3m["total_shifts"].sum()) == 3
-	assert int(ytd["total_shifts"].sum()) == 5
+	assert int(academic_ytd["total_shifts"].sum()) == 2
 	assert float(month["workload_points"].sum()) == 1.5
 	assert float(l3m["workload_points"].sum()) == 4.0
-	assert float(ytd["workload_points"].sum()) == 7.0
+	assert float(academic_ytd["workload_points"].sum()) == 2.5
 	assert int(l3m.loc[l3m["resident_name"] == "Ada", "total_shifts"].iloc[0]) == 1
 	assert int(l3m.loc[l3m["resident_name"] == "Ben", "total_shifts"].iloc[0]) == 2

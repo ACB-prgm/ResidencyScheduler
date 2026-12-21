@@ -78,7 +78,7 @@ The page shows:
 - Solver controls and recent run status
 - A read-only, color-coded calendar using the call shift's start date
 - Workload summary
-	- Month shows only the selected month, L3M shows the selected month plus the prior two months, and YTD shows January through the selected month. Only saved assignments contribute.
+	- Month shows only the selected month, L3M shows the selected month plus the prior two months, and Academic YTD counts from July 1 through the end of the selected month. For example, February 2027 includes July 2026 through February 2027. Only saved assignments contribute.
 	- Weekday means Monday through Thursday. Friday, Saturday, and Sunday are displayed separately.
 	- Monday-Thursday, Friday, Saturday, and Sunday counts are balanced independently after raw total shifts. Category-specific surplus from the prior three months also affects the schedule.
 	- Workload Points use Monday-Thursday = 1, Friday = 1.5, Saturday = 2, and Sunday = 1.5. This column summarizes the final mix; it is not a separate aggregate solver target.
