@@ -216,7 +216,7 @@ def scheduling_transaction():
 		else:
 			conn.execute(
 				"LOCK TABLE residents, schedule_periods, schedule_requests, recurring_preferences, "
-				"schedule_rules, assignments IN SHARE ROW EXCLUSIVE MODE"
+				"schedule_rules, assignments, schedule_versions, schedule_changes, app_state IN SHARE ROW EXCLUSIVE MODE"
 			)
 		token = _SCHEDULING_CONNECTION.set(conn)
 		try:
@@ -232,7 +232,11 @@ def init_db() -> None:
 			with get_connection() as conn:
 				conn.begin_schema_upgrade()
 				_prepare_schema(conn)
+				legacy = not _table_exists(conn, "schedule_versions")
 				conn.run_script(_schema_sql(conn.dialect))
+				if legacy:
+					conn.execute("""INSERT INTO schedule_versions(period_id, kind, payload)
+						SELECT DISTINCT period_id, 'unverified', '[]' FROM assignments""")
 				seed_calendar_months(conn)
 				if conn.dialect == "sqlite":
 					violation = conn.execute("PRAGMA foreign_key_check").fetchone()
@@ -421,6 +425,29 @@ def _schema_sql(dialect: str) -> str:
 		FOREIGN KEY (period_id) REFERENCES schedule_periods(id) ON DELETE CASCADE,
 		FOREIGN KEY (resident_id) REFERENCES residents(id) ON DELETE CASCADE,
 		UNIQUE(period_id, work_date, resident_id)
+	);
+
+	CREATE TABLE IF NOT EXISTS schedule_versions (
+		id {id_type},
+		period_id INTEGER NOT NULL REFERENCES schedule_periods(id),
+		kind TEXT NOT NULL,
+		payload TEXT NOT NULL,
+		calendar_id TEXT,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE INDEX IF NOT EXISTS versions_by_month ON schedule_versions(period_id, kind, id);
+
+	CREATE TABLE IF NOT EXISTS schedule_changes (
+		id {id_type},
+		period_id INTEGER NOT NULL REFERENCES schedule_periods(id),
+		base_id INTEGER NOT NULL,
+		payload TEXT NOT NULL,
+		calendar_id TEXT NOT NULL,
+		approvals TEXT NOT NULL,
+		status TEXT NOT NULL,
+		actor TEXT NOT NULL,
+		error TEXT,
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
 
 	CREATE TABLE IF NOT EXISTS schedule_runs (

@@ -11,6 +11,7 @@ from residency_scheduler.cache import (
 	get_cached_period,
 	get_cached_residents,
 )
+from residency_scheduler.history import latest
 from residency_scheduler.repository import update_schedule_period_settings
 from residency_scheduler.ui import flash_error, flash_success, render_page_header, render_user_guide
 
@@ -18,64 +19,44 @@ can_manage_schedule = is_administrator(require_page_auth())
 
 period_id = render_page_header(
 	"Residency Call Scheduler",
-	"Configure the active schedule month and review month-level status.",
+	"Choose a month to check call coverage or plan a schedule.",
 	month_location="home",
 )
 
-render_user_guide(
-	"Home",
-	"""
-	### Overview
-	The Residency Call Scheduler builds one call schedule for the selected year-month. It uses the resident roster, availability and preferences, scheduling rules, and recent prior schedules to create balanced assignments.
-
-	### Current workflow
-	1. Select the year-month you want to edit.
-	2. Maintain the active resident roster.
-	3. Enter availability, preferences, vacations, and hard preassignments.
-	4. Add scheduling rules for month-specific constraints.
-	5. Generate the schedule, review workload and violations, make manual edits if needed, then publish or export.
-
-	### Key definitions
-	- **Year-month:** the schedule period currently being edited.
-	- **Resident:** a person eligible for call assignments.
-	- **Availability/preference:** a dated entry such as vacation, unavailable, prefer off, prefer work, or assign.
-	- **Scheduling rule:** a month-specific rule such as weekday counts, weekday pairs, or away rotation.
-	- **Generated assignment:** a solver-created call assignment for a resident on a work date.
-	- **Publish/export:** publishing writes app-generated events to Google Calendar; export downloads an ICS calendar file.
-	- **Hard:** must be honored by the solver.
-	- **Soft:** affects the solver score but can be violated when needed.
-
-	### How this works
-	This version assumes one 6:00 PM-7:00 AM night shift per calendar day. The solver honors hard availability, preferences, and rules first, then balances total workload, Friday/Saturday/Sunday shifts, preferences, rolling fairness, and back-to-back shifts.
-	""",
-	expanded=True,
-	callout=(
-		"Every page has a User Guide at the top. Open it before using the page for explanations of its fields, "
-		"behavior, and examples."
-	),
-)
-
-period = get_cached_period(period_id)
-assignments = get_cached_assignments(period_id)
-active_residents = get_cached_residents(active_only=True)
+with st.spinner("Loading month overview…"):
+	period = get_cached_period(period_id)
+	assignments = get_cached_assignments(period_id)
+	active_residents = get_cached_residents(active_only=True)
+	published = latest(period_id) is not None
+	needs_review = not published and not assignments.empty and latest(period_id, "unverified") is not None
 nights_in_month = calendar.monthrange(int(period["year"]), int(period["month"]))[1]
 total_assignments = nights_in_month * int(period["required_count"])
 
 cols = st.columns(4)
-cols[0].metric("Nights in month", nights_in_month)
-cols[1].metric("Residents/night", int(period["required_count"]))
-cols[2].metric("Total assignments", total_assignments)
+cols[0].metric("Call dates", nights_in_month)
+cols[1].metric("Residents per date", int(period["required_count"]))
+cols[2].metric("Staffing target", total_assignments, help="Total call slots to fill this month.")
 cols[3].metric("Active residents", len(active_residents))
 
-if can_manage_schedule:
+if published:
+	st.caption("Published to Google Calendar. Open View and Generate Schedule to review the schedule and any proposed changes.")
+elif needs_review:
+	st.caption("Calendar publication needs verification. Open View and Generate Schedule to review this month.")
+elif assignments.empty:
+	st.caption("No working schedule yet. Open View and Generate Schedule to begin.")
+else:
+	st.caption(f"Draft with {len(assignments)} assignments. Open View and Generate Schedule to review it.")
+
+if can_manage_schedule and not published and not needs_review:
 	with st.expander("Month settings"):
 		with st.form("month_settings"):
 			required_count = st.number_input(
-				"Residents per night",
+				"Residents per call date",
 				min_value=1,
 				max_value=10,
 				value=int(period["required_count"]),
 				step=1,
+				help="How many residents the scheduler must assign each day in this month.",
 			)
 			submitted = st.form_submit_button("Save month settings", type="primary")
 
@@ -89,8 +70,13 @@ if can_manage_schedule:
 			flash_success("Month settings saved.")
 		st.rerun()
 
-if not assignments.empty:
-	st.caption(f"{len(assignments)} assignment(s) currently generated for this month.")
+render_user_guide(
+	"Home",
+	"""
+	- **Residents** shows the roster and identifies administrators.
+	- **Availability & Preferences** is where you enter dates, recurring weekdays, and monthly rules such as City of Hope.
+	- **View and Generate Schedule** shows the calendar, how call is distributed across the academic year, and ways to review or propose changes.
 
-with st.expander("Developer details"):
-	st.write({"period_id": int(period["id"]), "year": int(period["year"]), "month": int(period["month"])})
+	Administrators can set monthly staffing above. After Google Calendar publication, every affected resident must approve a proposed change before it goes live.
+	""",
+)

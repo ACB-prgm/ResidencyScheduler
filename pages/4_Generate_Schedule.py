@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import streamlit as st
+from residency_scheduler import history, repository as repo
 from streamlit_calendar import calendar
 
 from residency_scheduler.auth import is_administrator, require_page_auth
@@ -9,13 +10,12 @@ from residency_scheduler.calendar.google import (
 	has_calendar_scopes,
 	list_writable_calendars,
 	publish_period_to_calendar,
-	wipe_period_from_calendar,
+	reconcile,
 )
 from residency_scheduler.calendar.ical import build_fullcalendar_events, build_ical_calendar
 from residency_scheduler.cache import (
 	clear_month_data_cache,
 	get_cached_expanded_schedule_requests,
-	get_cached_month_context,
 	get_cached_resident_options,
 	get_cached_residents,
 	get_cached_workload_summary_for_scope,
@@ -99,44 +99,12 @@ def _clear_google_calendar_caches() -> None:
 auth_session = require_page_auth()
 can_manage_schedule = is_administrator(auth_session)
 
-period_id = render_page_header(
-	"Generate Schedule",
-	"Run, review, edit, and export the selected month.",
-	month_location="generate",
-)
-render_user_guide(
-	"Generate Schedule",
-	"""
-	Use this page to generate, review, adjust, publish, export, or clear the selected month. The Year-Month selector controls every action on this page.
-
-	### Generate and clear
-	- **Solver max time** is the maximum time the solver may search for a better result; it may finish sooner. Longer limits can improve difficult schedules.
-	- **Run scheduler** uses active residents, dated and recurring preferences, scheduling rules, and rolling fairness from prior months. Running it again replaces all current local assignments for the selected month, including manual edits.
-	- **Wipe current schedule** permanently deletes only the selected month's local assignments. It preserves residents, availability/preferences, scheduling rules, hard assign requests, and solver run history. It does not remove published Google Calendar events; wipe those first in the Google Calendar section when needed.
-
-	### Review and edit
-	- **Calendar** shows one color-coded, all-day display entry on each call shift's start date. It is read-only; use Edit Assignment for changes.
-	- **Workload summary** shows total shifts, Monday-Thursday weekday shifts, Friday shifts, Saturday shifts, Sunday shifts, informational workload points, hard assigned shifts, and manual shifts by resident.
-	  - **Month** uses the selected month, **L3M** uses the selected month plus the prior two months, and **Academic YTD** uses July through the selected month of the July–June academic year. Only months with saved assignments contribute.
-	  - Raw total shifts are balanced first. Within that constraint, the solver independently balances each resident's Monday-Thursday, Friday, Saturday, and Sunday counts, including category-specific surplus from the prior three months.
-	  - Category values are configurable: Monday-Thursday = 1 point, Friday = 1.5 points, Saturday = 2 points, and Sunday = 1.5 points. They make a Saturday-count imbalance more costly than a Friday/Sunday or weekday imbalance. **Workload Points** displays the resulting mix for comparison; the solver does not optimize the aggregate point total.
-	- **Preference violations** lists soft prefer-off requests that received an assignment. Hard requests cannot appear as violations because they are mandatory.
-	- **Edit Assignment** defaults to swapping two unlocked assignments, or you can choose Reassign for a single shift. The form warns when the proposed change would assign someone on a prefer-off date or remove someone from a prefer-work date. Soft preference impacts remain allowed; hard conflicts must be resolved before saving. Selecting "Create hard assign request" also saves dated hard assign requests that remain in effect on future solver runs and survive a local schedule wipe.
-
-	### Publish and troubleshoot
-	- **Google Calendar publishing** remembers your selected writable calendar. Publishing verifies nightly staffing, writes the current schedule as all-day events, then removes superseded scheduler events for that month. Try publishing again if an operation is interrupted. Residents with email addresses are added as attendees. Google sends invitation and update emails only to attendees outside Google Calendar.
-	- **Refresh Google Calendar status** checks the calendar again. **Wipe Scheduler Events** removes only app-generated events for this month from the selected Google Calendar and does not change the local schedule.
-	- **ICS export** downloads a one-time calendar file with 6:00 PM-7:00 AM shifts. Importing it does not create a live sync.
-	- **Developer details** retains the latest solver status, score, and warnings for troubleshooting, even after local assignments are wiped.
-	""",
-)
-month_context = get_cached_month_context(period_id)
-period = month_context["period"]
-assignments = month_context["assignments"]
-if can_manage_schedule:
-	max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5)
-
-	if st.button("Run scheduler", type="primary"):
+@st.dialog("Run Scheduler?")
+def confirm_run(period_id, month_label, max_time):
+	st.write(f"Generate a new draft for **{month_label}**? A successful run replaces the working draft, including manual edits. Published changes require resident approval.")
+	if st.button("Cancel"):
+		st.rerun()
+	if st.button("Generate draft", type="primary"):
 		with st.spinner("Generating schedule..."):
 			result = solve_period(period_id, max_time_seconds=max_time)
 
@@ -150,6 +118,46 @@ if can_manage_schedule:
 		clear_month_data_cache()
 		st.rerun()
 
+
+with st.spinner("Loading calendar…", show_time=True):
+	period_id = render_page_header("View and Generate Schedule", "Review call coverage and workload for the selected month.", month_location="generate")
+	period = repo.get_period(period_id)
+	month_label = f"{period['year']}-{period['month']:02d}"
+	published = history.latest(period_id)
+	unverified = history.latest(period_id, "unverified")
+	draft = repo.get_assignments(period_id)
+	public = history.materialize(period_id, published["payload"]) if published else None
+	show_draft = not published
+	if published and can_manage_schedule and history.pairs(public) != history.pairs(draft):
+		show_draft = st.radio("Schedule version", ["Published", "Working draft"], horizontal=True, key=f"view_{period_id}") == "Working draft"
+	assignments = draft if show_draft else public
+
+if unverified:
+	st.warning("History incomplete. An admin must check this saved month against Google Calendar.")
+elif published:
+	st.caption("Working draft · Changes require approval" if show_draft else f"Published · {published['created_at']}")
+elif not draft.empty:
+	st.caption("Draft · Awaiting first publication")
+
+if can_manage_schedule and not unverified:
+	max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5,
+		help="A longer search gives the scheduler more time to improve the result.")
+	if st.button("Run Scheduler", type="primary"):
+		confirm_run(period_id, month_label, max_time)
+	with st.expander("Recent drafts"):
+		versions = repo.read_sql("SELECT * FROM schedule_versions WHERE period_id=? AND kind='draft' ORDER BY id DESC", (period_id,))
+		if versions.empty:
+			st.caption("The last three generated drafts will appear here.")
+		else:
+			options = {f"{v.created_at} · #{v.id}": v for v in versions.itertuples()}
+			version = options[st.selectbox("Preview draft", options.keys())]
+			st.dataframe(history.materialize(period_id, version.payload)[["work_date", "resident_name"]], hide_index=True)
+			if st.button("Restore as working draft"):
+				history.restore(period_id, version.id)
+				clear_month_data_cache()
+				st.rerun()
+
+if can_manage_schedule and not published and not unverified:
 	with st.expander("Wipe current schedule"):
 		if assignments.empty:
 			st.info("No local assignments exist for the selected month.")
@@ -158,7 +166,7 @@ if can_manage_schedule:
 			st.warning(
 				f"This permanently deletes {len(assignments)} local assignment(s) for {month_label}, including manual edits. "
 				"It does not delete Google Calendar events, availability/preferences, scheduling rules, hard assign requests, "
-				"or solver run history. Wipe published Google Calendar events first when needed."
+				"or solver run history."
 			)
 			confirmation_key = f"confirm_local_schedule_wipe_{period_id}"
 			confirmed = st.checkbox(
@@ -201,11 +209,12 @@ if not assignments.empty:
 	)
 	summary = get_cached_workload_summary_for_scope(period_id, workload_range)
 	st.caption(f"Showing workload: {workload_range}")
+	violations = repo.get_preference_violations(period_id) if can_manage_schedule else None
 	metric_cols = st.columns(3)
 	metric_cols[0].metric("Total shifts", int(summary["total_shifts"].sum()) if not summary.empty else 0)
 	metric_cols[1].metric("Workload points", f"{summary['workload_points'].sum():.1f}" if not summary.empty else "0.0")
 	if can_manage_schedule:
-		metric_cols[2].metric("Violations", len(month_context["preference_violations"]))
+		metric_cols[2].metric("Violations", len(violations))
 	display_summary = summary.rename(
 		columns={
 			"resident_name": "Resident",
@@ -227,9 +236,8 @@ if not assignments.empty:
 		key=f"workload_summary_{period_id}_{workload_range.lower()}",
 	)
 
-	if can_manage_schedule:
+	if can_manage_schedule and show_draft and not unverified:
 		st.markdown("### Preference violations")
-		violations = month_context["preference_violations"]
 		if violations.empty:
 			st.success("No soft time-off violations in the current schedule.")
 		else:
@@ -369,7 +377,12 @@ if not assignments.empty:
 else:
 	st.info("No assignments have been generated for this month yet.")
 
-if can_manage_schedule:
+render_user_guide("View and Generate Schedule", """
+**Run Scheduler** creates a working draft. Review workload and proposed corrections before publishing.
+**Wipe current schedule** clears the working month before first publication. Recent drafts can be restored.
+After publication, every affected resident must approve a change. **ICS export** downloads a one-time copy.
+""")
+if can_manage_schedule and not published:
 	st.markdown("### Google Calendar publishing")
 	if not has_calendar_scopes(auth_session):
 		st.warning("Sign out and sign in again to grant Google Calendar access.")
@@ -420,22 +433,17 @@ if can_manage_schedule:
 				st.info("No existing Residency Scheduler events were found for this month in the selected calendar.")
 				confirm_replace = True
 
-			wipe_col, publish_col = st.columns(2)
-			if wipe_col.button("Wipe Scheduler Events", disabled=not can_publish or not existing_event_ids):
-				try:
-					set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
-					result = wipe_period_from_calendar(int(period_id), calendar_id, auth_session)
-				except Exception as exc:
-					flash_error(f"Google Calendar wipe failed: {exc}")
-				else:
-					flash_success(f"Deleted {result.deleted_count} Residency Scheduler event(s) from Google Calendar.")
-				_clear_google_event_cache()
-				st.rerun()
-
-			if publish_col.button(
+			if unverified and can_publish:
+				if st.button("Reconcile saved schedule" if existing_event_ids else "Confirm this month was never published"):
+					try:
+						reconcile(period_id, calendar_id, auth_session, mark_draft=not existing_event_ids)
+						st.rerun()
+					except Exception as exc:
+						st.error(str(exc))
+			if st.button(
 				"Publish to Google Calendar",
 				type="primary",
-				disabled=not can_publish or not confirm_replace or assignments.empty,
+				disabled=bool(unverified) or not can_publish or not confirm_replace or assignments.empty,
 			):
 				try:
 					set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
@@ -453,8 +461,8 @@ if can_manage_schedule:
 				_clear_google_event_cache()
 				st.rerun()
 
-runs = month_context["latest_runs"]
 if can_manage_schedule:
+	runs = repo.get_schedule_runs(period_id, limit=1)
 	with st.expander("Developer details"):
 		if runs.empty:
 			st.info("No solver runs recorded for this month.")

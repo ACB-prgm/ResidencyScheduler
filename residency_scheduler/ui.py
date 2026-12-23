@@ -63,8 +63,8 @@ def render_card_action_styles() -> None:
 		<style>
 		div[data-testid="stButton"] > button,
 		div[data-testid="stFormSubmitButton"] > button {
-			min-width: 6rem;
-			white-space: nowrap;
+			max-width: 100%;
+			white-space: normal;
 		}
 		</style>
 		""",
@@ -107,11 +107,12 @@ def select_month(location: str = "global") -> tuple[int, int]:
 		st.session_state[widget_key] = active_label
 
 	month_label = st.selectbox(
-		"Year-Month",
+		"Schedule month",
 		month_labels,
 		key=widget_key,
 		on_change=_persist_month_selection,
 		args=(widget_key,),
+		help="This month follows you between scheduling pages during your visit.",
 	)
 	year, month = month_options[month_label]
 	st.session_state[ACTIVE_MONTH_KEY] = f"{year}-{month:02d}"

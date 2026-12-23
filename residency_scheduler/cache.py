@@ -14,9 +14,9 @@ from residency_scheduler.db import get_cache_db_path, get_database_url, init_db,
 from residency_scheduler import repository
 
 T = TypeVar("T")
-CACHE_KEY_VERSION = "v7"
+CACHE_KEY_VERSION = "v8"
 CACHE_TTL_SECONDS = 60
-SCHEMA_INIT_VERSION = "sqlite-upgrade-v2"
+SCHEMA_INIT_VERSION = "schedule-versions-v3"
 
 
 def ensure_database_initialized() -> bool:

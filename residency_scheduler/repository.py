@@ -144,10 +144,13 @@ def get_or_create_schedule_period(
 		return int(cursor.fetchone()["id"])
 
 
+@scheduling_transaction()
 def update_schedule_period_settings(period_id: int, required_count: int, google_calendar_id: str | None = None) -> None:
 	if required_count < 1:
 		raise ValueError("Residents per night must be at least 1.")
 	with get_connection() as conn:
+		if conn.execute("SELECT id FROM schedule_versions WHERE period_id=? AND kind='published'", (period_id,)).fetchone():
+			raise ValueError("Staffing is fixed after publication.")
 		cursor = conn.execute(
 			"""
 			UPDATE schedule_periods
@@ -1315,6 +1318,7 @@ def _next_resident_color(used_colors: set[str], resident_id: int) -> str:
 	raise ValueError("No unused resident colors remain in the configured palette.")
 
 
+@scheduling_transaction()
 def save_assignments(period_id: int, assignments: Iterable[dict]) -> None:
 	rows = [
 		(
@@ -1336,8 +1340,11 @@ def save_assignments(period_id: int, assignments: Iterable[dict]) -> None:
 			""",
 			rows,
 		)
+		from residency_scheduler.history import archive_draft
+		archive_draft(period_id)
 
 
+@scheduling_transaction()
 def delete_schedule_assignments(period_id: int) -> int:
 	"""Delete only the local assignments for one schedule month."""
 	with get_connection() as conn:

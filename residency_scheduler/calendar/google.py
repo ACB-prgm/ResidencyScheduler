@@ -15,7 +15,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from residency_scheduler import auth
+from residency_scheduler import auth, history
 from residency_scheduler.db import get_connection, get_engine, scheduling_transaction
 from residency_scheduler.repository import get_app_state, get_assignments, get_period, period_dates, set_app_state
 
@@ -99,6 +99,12 @@ def publish_period_to_calendar(
 		with scheduling_transaction():
 			period = get_period(period_id)
 			assignments = get_assignments(period_id)
+			if history.latest(period_id, "unverified"):
+				raise ValueError("Reconcile the saved month against Google Calendar first.")
+			previous = history.latest(period_id)
+			if previous and (calendar_id != previous["calendar_id"] or
+					history.pairs(assignments) != history.pairs(history.materialize(period_id, previous["payload"]))):
+				raise ValueError("Published changes require affected resident approval.")
 			required = dict.fromkeys(period_dates(period_id), int(period["required_count"]))
 			if Counter(assignments["work_date"]) != required:
 				raise ValueError("Regenerate the schedule before publishing. Each night must have the required staffing.")
@@ -120,7 +126,8 @@ def publish_period_to_calendar(
 		with scheduling_transaction():
 			if get_period(period_id)["required_count"] != period["required_count"] or not get_assignments(period_id).equals(assignments):
 				raise RuntimeError("The local schedule changed during publishing. Publish the latest schedule to finish Calendar cleanup.")
-		deleted = _delete_events(service, calendar_id, obsolete)
+			deleted = _delete_events(service, calendar_id, obsolete)
+			history.confirm(period_id, calendar_id, assignments)
 		return PublishResult(deleted_count=deleted, inserted_count=added, calendar_id=calendar_id)
 
 
@@ -135,6 +142,8 @@ def wipe_period_from_calendar(
 		raise PermissionError("Only the administrator can change Google Calendar schedules.")
 	service = service or get_calendar_service(auth_session)
 	with _calendar_operation(calendar_id, period_id) as generation_key:
+		if history.latest(period_id) or history.latest(period_id, "unverified"):
+			raise ValueError("Published schedules require affected resident approval.")
 		existing = _list_existing_period_events(service, calendar_id, get_period(period_id))
 		deleted = _delete_events(service, calendar_id, list(existing))
 		# A later publish needs new IDs because Google can retain deleted event IDs.
@@ -301,3 +310,28 @@ def _credentials_from_auth_session(auth_session: dict[str, Any]) -> Credentials:
 		if expires_at:
 			auth_session["expires_at"] = expires_at.isoformat()
 	return credentials
+
+
+def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=False):
+	"""Verify both coverage and identities. Never infer a publication from a local event ID."""
+	if not auth.is_administrator(auth_session):
+		raise PermissionError("Only an administrator can reconcile history.")
+	service = service or get_calendar_service(auth_session)
+	with _calendar_operation(calendar_id, period_id), scheduling_transaction() as conn:
+		period = get_period(period_id)
+		frame = get_assignments(period_id)
+		events = _list_existing_period_events(service, calendar_id, period)
+		if not events and mark_draft and not history.latest(period_id):
+			conn.execute("DELETE FROM schedule_versions WHERE period_id=? AND kind='unverified'", (period_id,))
+			history.archive_draft(period_id)
+			return
+		expected = Counter((r.work_date, r.resident_name.strip().casefold()) for r in frame.itertuples())
+		actual = Counter((event.get("start", {}).get("date"), event.get("summary", "").strip().casefold())
+			for event in events.values())
+		if (actual != expected or Counter(frame.work_date) != dict.fromkeys(period_dates(period_id), period["required_count"])
+				or any(n != 1 for n in actual.values())):
+			raise ValueError(f"History incomplete. Missing or different calls: {list(expected - actual)[:5]}. "
+				f"Extra or duplicate calls: {list(actual - expected)[:5]}. Check staffing and resident names.")
+		if history.latest(period_id):
+			raise ValueError("This month already has a confirmed publication.")
+		history.confirm(period_id, calendar_id, frame)

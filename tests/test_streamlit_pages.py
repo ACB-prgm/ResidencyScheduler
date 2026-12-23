@@ -152,7 +152,7 @@ def test_home_defaults_to_current_year_month(isolated_db):
 		("pages/1_Residents.py", "User Guide: Residents"),
 		("pages/2_Availability_and_Preferences.py", "User Guide: Availability and Preferences"),
 		("pages/3_Scheduling_Rules.py", "User Guide: Scheduling Rules"),
-		("pages/4_Generate_Schedule.py", "User Guide: Generate Schedule"),
+		("pages/4_Generate_Schedule.py", "User Guide: View and Generate Schedule"),
 	],
 )
 def test_each_page_renders_user_guide(isolated_db, script_path: str, guide_label: str):
@@ -208,15 +208,9 @@ def test_generate_schedule_guide_explains_replacement_wipe_and_publish_boundarie
 	app.run(timeout=5)
 
 	guide_text = "\n".join(item.value for item in app.markdown)
-	assert "Running it again replaces all current local assignments" in guide_text
+	assert "working draft" in guide_text
 	assert "Wipe current schedule" in guide_text
-	assert "does not remove published Google Calendar events" in guide_text
-	assert "Monday-Thursday = 1 point" in guide_text
-	assert "Friday = 1.5 points" in guide_text
-	assert "Saturday = 2 points" in guide_text
-	assert "Sunday = 1.5 points" in guide_text
-	assert "independently balances" in guide_text
-	assert "does not optimize the aggregate point total" in guide_text
+	assert "every affected resident must approve" in guide_text
 	assert "ICS export" in guide_text
 
 
@@ -317,7 +311,7 @@ def test_home_help_is_consolidated_and_month_settings_is_collapsed_section(isola
 	assert "User Guide: Home" in expander_labels
 	assert "Month settings" in expander_labels
 	assert "Scheduling assumptions" not in expander_labels
-	assert any("Every page has a User Guide at the top" in item.value for item in app.info)
+	assert any("View and Generate Schedule" in item.value for item in app.markdown)
 
 
 def test_availability_guide_explains_inclusive_shift_start_dates(isolated_db):
@@ -599,7 +593,7 @@ def test_resident_views_schedule_and_manages_only_own_availability(isolated_db):
 	app.query_params["month"] = "2026-09"
 	app.run()
 	assert not app.exception
-	assert all(button.label not in {"Run scheduler", "Delete local schedule", "Save swap", "Publish to Google Calendar"} for button in app.button)
+	assert all(button.label not in {"Run Scheduler", "Delete local schedule", "Save swap", "Publish to Google Calendar"} for button in app.button)
 
 	app = AppTest.from_file("pages/2_Availability_and_Preferences.py")
 	app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")
@@ -609,3 +603,14 @@ def test_resident_views_schedule_and_manages_only_own_availability(isolated_db):
 	assert f"edit_dated_{ada_id}" in {button.key for button in app.button}
 	assert f"edit_dated_{ben_id}" not in {button.key for button in app.button}
 	assert "assign" not in next(widget.options for widget in app.selectbox if widget.label == "Availability type")
+
+
+def test_scheduler_requires_confirmation(isolated_db):
+	app = AppTest.from_file(str(ROOT / "pages/4_Generate_Schedule.py"))
+	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
+	app.run()
+	next(b for b in app.button if b.label == "Run Scheduler").click().run()
+	assert any("Generate a new draft" in m.value for m in app.markdown)
+	next(b for b in app.button if b.label == "Cancel").click().run()
+	assert not app.exception
+	assert not any(b.label == "Generate draft" for b in app.button)

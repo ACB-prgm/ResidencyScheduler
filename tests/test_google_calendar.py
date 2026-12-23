@@ -247,20 +247,17 @@ def test_publish_notifies_only_external_guests_when_repairing_events(isolated_go
 	assert service.send_updates == ["externalOnly", "externalOnly"]
 
 
-def test_wipe_then_republish_uses_fresh_ids_without_touching_other_events(isolated_google_db):
+def test_published_schedule_cannot_be_wiped_or_replaced_without_approval(isolated_google_db):
 	period_id = _august_schedule()
-	service = FakeCalendarService(events=[{"id": "unrelated"}])
+	service = FakeCalendarService()
 	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
-	first_ids = set(service.live) - {"unrelated"}
-
-	result = google.wipe_period_from_calendar(period_id, "call", auth_session(), service=service)
-
-	assert result.deleted_count == 31
-	assert set(service.live) == {"unrelated"}
-	assert len(get_assignments(period_id)) == 31
-	google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
-	assert len(service.live) == 32
-	assert first_ids.isdisjoint(service.live)
+	first_ids = set(service.live)
+	with pytest.raises(ValueError, match="approval"):
+		google.wipe_period_from_calendar(period_id, "call", auth_session(), service=service)
+	save_assignments(period_id, [{"work_date": "2026-08-01", "resident_id": 2}])
+	with pytest.raises(ValueError, match="approval"):
+		google.publish_period_to_calendar(period_id, "call", auth_session(), service=service)
+	assert set(service.live) == first_ids
 
 
 def test_find_existing_events_checks_ownership_and_follows_pages(isolated_google_db):
@@ -288,8 +285,9 @@ def test_publish_and_wipe_are_serialized_across_local_connections(isolated_googl
 		finally:
 			service.release_first_insert.set()
 		assert publish.result(timeout=3).inserted_count == 31
-		assert wipe.result(timeout=3).deleted_count == 31
-	assert not service.live
+		with pytest.raises(ValueError, match="approval"):
+			wipe.result(timeout=3)
+	assert len(service.live) == 31
 
 
 def test_only_administrator_may_change_remote_schedule(isolated_google_db):
@@ -426,3 +424,37 @@ def isolated_google_db(tmp_path, monkeypatch):
 			]
 		)
 	)
+
+
+def test_history_migration_reconciliation_and_retention(isolated_google_db):
+	from residency_scheduler import history, repository as repo
+	from residency_scheduler.db import get_connection
+
+	period = _august_schedule()
+	with get_connection() as conn:
+		conn.execute("DROP TABLE schedule_versions")
+	init_db()
+	assert history.latest(period, "unverified")
+	frame = get_assignments(period)
+	events = [dict(google.build_assignment_event(repo.get_period(period), item), id=str(item.id))
+		for item in frame.itertuples()]
+	service = FakeCalendarService(events=events)
+	events[0]["summary"] = "Ben"
+	with pytest.raises(ValueError, match="incomplete"):
+		google.reconcile(period, "call", auth_session(), service)
+	events[0]["summary"] = "Ada"
+	google.reconcile(period, "call", auth_session(), service)
+	assert not service.actions
+	assert len(history.confirmed(202607, 202707)) == 1
+	for day in range(1, 6):
+		save_assignments(period, [{"work_date": f"2026-08-{day:02}", "resident_id": 2}])
+	drafts = repo.read_sql("SELECT * FROM schedule_versions WHERE kind='draft' ORDER BY id")
+	assert len(drafts) == 3
+	history.restore(period, int(drafts.iloc[0].id))
+	assert get_assignments(period).iloc[0].work_date == "2026-08-03"
+	assert len(history.materialize(period, history.latest(period)["payload"])) == 31
+	repo.record_solver_run(period, "OK", 0, [])
+	assert history.cleanup(date(2028, 7, 1), preview=True)["schedule_versions"] == 4
+	assert history.latest(period)
+	assert history.cleanup(date(2028, 7, 1))["schedule_runs"] == 1
+	assert history.latest(period) is None
