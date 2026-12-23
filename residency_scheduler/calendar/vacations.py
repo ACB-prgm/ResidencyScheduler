@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
 import json
 import re
 from zoneinfo import ZoneInfo
@@ -64,24 +65,52 @@ def _bounds(event):
 	return local(start).date(), (local(end) - timedelta(microseconds=1)).date()
 
 
-def _intervals(events, roster):
+class UnmatchedVacations(ValueError):
+	def __init__(self, items):
+		self.items = items
+		super().__init__("HH Vacation needs review. Open Calendar connections to match vacation events.")
+
+
+def resolve(session, item, resident_id):
+	if not auth.is_administrator(session):
+		raise PermissionError("Only admins can resolve vacation matches.")
+	if resident_id not in item["options"]:
+		raise ValueError("Select an eligible resident for this event.")
+	with scheduling_transaction():
+		matches = json.loads(repo.get_app_state("vacation_matches") or "{}")
+		matches[item["key"]] = resident_id
+		repo.set_app_state("vacation_matches", json.dumps(matches))
+
+
+def _intervals(events, roster, calendar_id, decisions):
 	names = defaultdict(list)
 	for row in roster.itertuples():
 		names[surname(row.name)].append(int(row.id))
 	ranges = defaultdict(list)
 	unresolved = []
+	used = {}
 	for event in events:
 		if event.get("status") == "cancelled":
 			continue
 		title = re.sub(r"\([^)]*\)", "", event.get("summary", "")).casefold().strip()
 		matches = [rid for name, ids in names.items() if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", title) for rid in ids]
 		start, end = _bounds(event)
-		if len(matches) != 1 or start > end:
-			unresolved.append(f"{start} · {title or 'hidden title'}")
-			continue
+		if start > end:
+			raise ValueError(f"Check the vacation ending before its start date on {start}.")
+		if len(matches) != 1:
+			identity = [calendar_id, event.get("id"), title, str(start), str(end), sorted(matches)]
+			key = sha256(json.dumps(identity).encode()).hexdigest()
+			options = matches or [*map(int, roster.id), 0]
+			if decisions.get(key) not in options:
+				unresolved.append(dict(key=key, label=f"{start} – {end} · {title or 'hidden title'}", options=options))
+				continue
+			used[key] = decisions[key]
+			if not decisions[key]:
+				continue
+			matches = [decisions[key]]
 		ranges[matches[0]].append((start, end))
 	if unresolved:
-		raise ValueError("Review ambiguous or unmatched HH Vacation events. " + ", ".join(unresolved[:10]))
+		raise UnmatchedVacations(unresolved)
 	rows = []
 	for rid, intervals in ranges.items():
 		merged = []
@@ -92,7 +121,7 @@ def _intervals(events, roster):
 				merged.append((start, end))
 		for start, end in merged:
 			rows.append((rid, start.isoformat(), end.isoformat(), repo._previous_thursday(start).isoformat()))
-	return rows
+	return rows, used
 
 
 def sync(service=None):
@@ -109,12 +138,13 @@ def sync(service=None):
 		while True:
 			page = service.events().list(calendarId=calendar_id, pageToken=token, singleEvents=True,
 				timeMin=f"{year-1}-06-01T00:00:00-07:00", timeMax=f"{year+11}-08-01T00:00:00-07:00",
-				fields="items(status,summary,start,end),nextPageToken").execute()
+				fields="items(id,status,summary,start,end),nextPageToken").execute()
 			events.extend(page.get("items", []))
 			token = page.get("nextPageToken")
 			if not token:
 				break
-		rows = _intervals(events, roster)
+		decisions = repo.get_app_state("vacation_matches")
+		rows, used = _intervals(events, roster, calendar_id, json.loads(decisions or "{}"))
 	except ValueError:
 		raise
 	except Exception as exc:
@@ -124,6 +154,10 @@ def sync(service=None):
 			raise ValueError("Calendar or roster changed during import. Refresh again.")
 		if started < (repo.get_app_state("vacation_sync") or ""):
 			return
+		if decisions != repo.get_app_state("vacation_matches"):
+			raise ValueError("Vacation matches changed. Refresh again.")
+		if decisions:
+			repo.set_app_state("vacation_matches", json.dumps(used))
 		conn.execute("DELETE FROM vacations")
 		if rows:
 			conn.executemany("INSERT INTO vacations(resident_id,start_date,end_date,thursday) VALUES (?,?,?,?)", rows)

@@ -18,10 +18,13 @@ auth_session = require_google_auth(render_sidebar=False)
 
 if st.session_state.get("opened_by") != auth_session["email"]:
 	with st.spinner("Checking vacation dates and schedule history…", show_time=True):
+		st.session_state.pop("unmatched_vacations", None)
 		try:
 			vacations.sync()
 		except ValueError as exc:
 			st.session_state["sync_problem"] = str(exc)
+			if isinstance(exc, vacations.UnmatchedVacations) and is_administrator(auth_session):
+				st.session_state["unmatched_vacations"] = exc.items
 		else:
 			st.session_state.pop("sync_problem", None)
 		changes.retry()

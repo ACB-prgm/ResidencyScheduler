@@ -161,3 +161,20 @@ def test_admin_cannot_write_schedule_events_to_vacation_calendar(vacation_setup,
 		operation(period_id, "hh", {"email": google.auth.ADMIN_EMAIL}, service=service)
 
 	assert service.calls == []
+
+
+def test_admin_can_resolve_unmatched_event_and_edited_event_needs_review_again(vacation_setup):
+	year, ada = vacation_setup
+	event = all_day_event("leave", "Nickname (Rotation)", f"{year}-08-01", f"{year}-08-03")
+	service = ReadOnlyCalendar({None: {"items": [event]}})
+	with pytest.raises(vacations.UnmatchedVacations) as exc:
+		vacations.sync(service)
+	item = exc.value.items[0]
+	with pytest.raises(PermissionError):
+		vacations.resolve({"email": "resident@example.com"}, item, ada)
+	vacations.resolve({"email": google.auth.ADMIN_EMAIL}, item, ada)
+	vacations.sync(service)
+	assert repo.imported_requests(f"{year}-08").resident_id.tolist() == [ada]
+	event["summary"] = "Another person"
+	with pytest.raises(vacations.UnmatchedVacations):
+		vacations.sync(service)

@@ -144,6 +144,8 @@ elif not draft.empty:
 review.settings(period, can_manage_schedule)
 
 if can_manage_schedule and not unverified:
+	if not repo.get_app_state("vacation_calendar"):
+		st.info("HH Vacation is awaiting setup. Connect it under Calendar connections to include automatic exclusions.")
 	max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5,
 		help="A longer search gives the scheduler more time to improve the result.")
 	if st.button("Run Scheduler", type="primary"):
@@ -400,6 +402,19 @@ if can_manage_schedule:
 							st.error(str(exc))
 				else:
 					st.info(f"Share the {role} calendar with the signed-in admin, then refresh.")
+			unmatched = st.session_state.get("unmatched_vacations")
+			if unmatched:
+				st.warning(f"{len(unmatched)} vacation events need review before the next import.")
+				item = unmatched[0]
+				st.text(item["label"])
+				names = {rid: name for name, rid in repo.get_resident_options().items()}
+				names[0] = "Outside the eligible roster"
+				resident = st.selectbox("Who is on vacation?", item["options"], index=None,
+					format_func=names.get, key="resolve_" + item["key"])
+				if st.button("Save match and refresh", disabled=resident is None):
+					vacations.resolve(auth_session, item, resident)
+					st.session_state.pop("opened_by", None)
+					st.rerun()
 			if st.button("Refresh connections and vacation dates"):
 				_clear_google_calendar_caches()
 				st.session_state.pop("opened_by", None)
