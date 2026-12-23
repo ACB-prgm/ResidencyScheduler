@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from residency_scheduler.calendar import vacations
+from residency_scheduler.calendar import google, vacations
 from residency_scheduler.auth import active_resident_id, is_administrator, render_authenticated_sidebar, require_google_auth
 from residency_scheduler import changes, history, notifications, repository as repo
 from residency_scheduler.cache import ensure_database_initialized
@@ -27,6 +27,7 @@ if st.session_state.get("opened_by") != auth_session["email"]:
 				st.session_state["unmatched_vacations"] = exc.items
 		else:
 			st.session_state.pop("sync_problem", None)
+			google.retry_exports()
 		changes.retry()
 		st.session_state["opened_by"] = auth_session["email"]
 	history.cleanup()
@@ -34,6 +35,10 @@ notifications.deliver()
 if st.session_state.get("sync_problem"):
 	st.warning(st.session_state["sync_problem"] if is_administrator(auth_session) else "Vacation refresh failed. Showing the last complete import.")
 if is_administrator(auth_session):
+	pending_exports = repo.read_sql("""SELECT p.year, p.month FROM schedule_versions v
+		JOIN schedule_periods p ON p.id=v.period_id WHERE v.kind='publishing'""")
+	for pending in pending_exports.itertuples():
+		st.warning(f"{pending.year}-{pending.month:02d} · Google Calendar export pending. Check for a partial update and review the calendar connection.")
 	pending_email = repo.read_sql("SELECT COUNT(*) AS total FROM notifications WHERE email_status='pending'").iloc[0].total
 	if pending_email:
 		st.sidebar.caption(f"{pending_email} emails awaiting delivery. Check SMTP settings and roster email addresses.")

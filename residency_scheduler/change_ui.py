@@ -1,4 +1,5 @@
 """Published schedule proposals and resident decisions."""
+from hashlib import sha256
 import json
 
 import pandas as pd
@@ -25,7 +26,8 @@ def _preview(period_id, before, after):
 
 def _submit(period_id, published, before, candidate, session):
 	_preview(period_id, before, candidate)
-	if st.button("Request resident approval", type="primary",
+	signature = sha256(history.encode(candidate).encode()).hexdigest()
+	if st.button("Request resident approval", type="primary", key=f"propose_{published['id']}_{signature}",
 			help="Every resident gaining or giving up call must approve, including the proposer."):
 		try:
 			changes.propose(period_id, published["id"], candidate, session)

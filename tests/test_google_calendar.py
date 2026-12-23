@@ -458,3 +458,23 @@ def test_history_migration_reconciliation_and_retention(isolated_google_db):
 	assert history.latest(period)
 	assert history.cleanup(date(2028, 7, 1))["schedule_runs"] == 1
 	assert history.latest(period) is None
+
+
+def test_app_open_retries_only_the_reviewed_first_export(isolated_google_db, monkeypatch):
+	from residency_scheduler import history
+	pid = _august_schedule()
+	service = FakeCalendarService()
+	service.fail_insert_on = 2
+	with pytest.raises(RuntimeError):
+		google.publish_period_to_calendar(pid, "call", auth_session(), service)
+	assert not history.latest(pid)
+	pending = history.latest(pid, "publishing")
+	assert pending
+	save_assignments(pid, [{"work_date": "2026-08-01", "resident_id": 2}])
+	monkeypatch.setattr(google.vacations, "service_for", lambda role, calendar: service)
+	google.retry_exports()
+	google.retry_exports()
+	assert len(service.live) == 31
+	assert not history.latest(pid, "publishing")
+	assert history.latest(pid)["payload"] == pending["payload"]
+	assert len(get_assignments(pid)) == 1

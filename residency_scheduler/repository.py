@@ -147,7 +147,7 @@ def update_schedule_period_settings(period_id: int, required_count: int, google_
 	if required_count < 1:
 		raise ValueError("Residents per night must be at least 1.")
 	with get_connection() as conn:
-		if conn.execute("SELECT id FROM schedule_versions WHERE period_id=? AND kind='published'", (period_id,)).fetchone():
+		if conn.execute("SELECT id FROM schedule_versions WHERE period_id=? AND kind IN ('published','publishing','unverified')", (period_id,)).fetchone():
 			raise ValueError("Staffing is fixed after publication.")
 		cursor = conn.execute(
 			"""

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from hashlib import sha256
+
 import streamlit as st
 from residency_scheduler import change_ui, history, repository as repo, review
 from streamlit_calendar import calendar
@@ -125,6 +127,7 @@ with st.spinner("Loading calendar…", show_time=True):
 	month_label = f"{period['year']}-{period['month']:02d}"
 	published = history.latest(period_id)
 	unverified = history.latest(period_id, "unverified")
+	exporting = history.latest(period_id, "publishing")
 	draft = repo.get_assignments(period_id)
 	public = history.materialize(period_id, published["payload"]) if published else None
 	show_draft = not published
@@ -134,7 +137,9 @@ with st.spinner("Loading calendar…", show_time=True):
 		show_draft = st.radio("Schedule version", ["Published", "Working draft"], horizontal=True, key=f"view_{period_id}") == "Working draft"
 	assignments = draft if show_draft else public
 
-if unverified:
+if exporting:
+	st.warning("Export pending. The app retries the reviewed schedule on the next visit.")
+elif unverified:
 	st.warning("History incomplete. An admin must check this saved month against Google Calendar.")
 elif published:
 	st.caption("Working draft · Changes require approval" if show_draft else f"Published · {published['created_at']}")
@@ -143,7 +148,7 @@ elif not draft.empty:
 
 review.settings(period, can_manage_schedule)
 
-if can_manage_schedule and not unverified:
+if can_manage_schedule and not unverified and not exporting:
 	if not repo.get_app_state("vacation_calendar"):
 		st.info("HH Vacation is awaiting setup. Connect it under Calendar connections to include automatic exclusions.")
 	max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5,
@@ -168,7 +173,7 @@ if can_manage_schedule and not unverified:
 				clear_month_data_cache()
 				st.rerun()
 
-if can_manage_schedule and not published and not unverified:
+if can_manage_schedule and not published and not unverified and not exporting:
 	with st.expander("Wipe current schedule"):
 		if assignments.empty:
 			st.info("No local assignments exist for the selected month.")
@@ -220,7 +225,7 @@ if not assignments.empty:
 	for missed in misses:
 		if can_manage_schedule or missed.resident_id == active_resident_id(auth_session):
 			st.warning(f"{missed.resident_name} · Pre-vacation Thursday unavailable on {missed.work_date}.")
-	if can_manage_schedule and show_draft and not unverified:
+	if can_manage_schedule and show_draft and not unverified and not exporting:
 		st.markdown("### Request review")
 		review.corrections(period_id, assignments, expanded_requests)
 		with st.expander("Edit Assignment"):
@@ -454,11 +459,20 @@ if can_manage_schedule:
 			else:
 				can_publish = True
 
+			if existing_event_ids and not unverified and not exporting:
+				st.warning("Existing schedule events need review before first publication.")
+				if st.button("Verify this month against Calendar"):
+					try:
+						reconcile(period_id, calendar_id, auth_session)
+						st.rerun()
+					except Exception as exc:
+						st.error(str(exc))
+				can_publish = False
 			if existing_event_ids:
 				st.warning(
 					f"Found {len(existing_event_ids)} existing Residency Scheduler events for this month in the selected calendar."
 				)
-				confirm_replace = st.checkbox(
+				confirm_replace = exporting and st.checkbox(
 					"Publish the current schedule and remove superseded events.",
 					key=f"confirm_calendar_replacement_{period_id}_{calendar_id}",
 				)
@@ -478,14 +492,16 @@ if can_manage_schedule:
 				st.info("Connect this schedule calendar under Calendar connections to enable automatic publication after approvals.")
 			if st.button(
 				"Publish to Google Calendar",
+				key=f"publish_{period_id}_{calendar_id}_{sha256(history.encode(assignments).encode()).hexdigest()}",
 				type="primary",
-				disabled=not connected or bool(unverified) or not can_publish or not confirm_replace or assignments.empty,
+				disabled=not connected or bool(unverified) or not can_publish or not bool(confirm_replace) or assignments.empty,
 			):
 				try:
 					set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)
 					result = publish_period_to_calendar(
 						int(period_id), calendar_id, auth_session,
 						confirm_replace=bool(existing_event_ids) and confirm_replace,
+						reviewed=history.encode(assignments),
 					)
 				except Exception as exc:
 					flash_error(f"Google Calendar publish failed: {exc}")

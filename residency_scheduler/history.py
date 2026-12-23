@@ -94,7 +94,7 @@ def cleanup(today=None, *, preview=False):
 	with get_connection() as conn:
 		expired = """period_id IN (SELECT id FROM schedule_periods WHERE year*100+month < ?)
 			AND period_id NOT IN (SELECT period_id FROM schedule_changes WHERE status IN ('waiting','approved'))
-			AND period_id NOT IN (SELECT period_id FROM schedule_versions WHERE kind='unverified')"""
+			AND period_id NOT IN (SELECT period_id FROM schedule_versions WHERE kind IN ('unverified','publishing'))"""
 		counts = {}
 		for table in ("schedule_runs", "assignments", "schedule_changes", "schedule_versions"):
 			where, value = expired, cutoff

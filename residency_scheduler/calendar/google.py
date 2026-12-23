@@ -97,6 +97,7 @@ def publish_period_to_calendar(
 	time_zone: str = DEFAULT_TIME_ZONE,
 	*,
 	confirm_replace: bool = True,
+	reviewed=None,
 ) -> PublishResult:
 	if not auth.is_administrator(auth_session):
 		raise PermissionError("Only the administrator can change Google Calendar schedules.")
@@ -104,22 +105,41 @@ def publish_period_to_calendar(
 		raise ValueError("HH Vacation is read-only.")
 	service = service or get_calendar_service(auth_session)
 	vacations.sync()
-	with _calendar_operation(calendar_id, period_id) as generation_key:
-		with scheduling_transaction():
-			period = get_period(period_id)
-			assignments = get_assignments(period_id)
-			if history.latest(period_id, "unverified"):
-				raise ValueError("Reconcile the saved month against Google Calendar first.")
-			previous = history.latest(period_id)
-			if previous and (calendar_id != previous["calendar_id"] or
-					history.pairs(assignments) != history.pairs(history.materialize(period_id, previous["payload"]))):
-				raise ValueError("Published changes require affected resident approval.")
-			required = dict.fromkeys(period_dates(period_id), int(period["required_count"]))
-			if Counter(assignments["work_date"]) != required:
-				raise ValueError("Regenerate the schedule before publishing. Each night must have the required staffing.")
+	with scheduling_transaction() as conn:
+		period = get_period(period_id)
+		assignments = get_assignments(period_id)
+		if reviewed is not None and history.encode(assignments) != reviewed:
+			raise ValueError("The draft changed. Review the latest calendar before publishing.")
+		if history.latest(period_id, "unverified"):
+			raise ValueError("Reconcile the saved month against Google Calendar first.")
+		previous = history.latest(period_id)
+		if previous and (calendar_id != previous["calendar_id"] or
+				history.pairs(assignments) != history.pairs(history.materialize(period_id, previous["payload"]))):
+			raise ValueError("Published changes require affected resident approval.")
+		validate_assignments(period_id, assignments)
+		pending = history.latest(period_id, "publishing")
+		if pending and (pending["calendar_id"] != calendar_id or pending["payload"] != history.encode(assignments)):
+			raise ValueError("Finish the pending export of the reviewed draft before publishing another version.")
+		if not previous and not pending:
+			if not confirm_replace and _list_existing_period_events(service, calendar_id, period):
+				raise ValueError("Calendar events changed. Review the current events and confirm replacement.")
+			conn.execute("INSERT INTO schedule_versions(period_id, kind, payload, calendar_id) VALUES (?, 'publishing', ?, ?)",
+				(period_id, history.encode(assignments), calendar_id))
+			pending = history.latest(period_id, "publishing")
+	return _export(pending or previous, service, time_zone, confirm_replace)
 
-			validate_assignments(period_id, assignments)
 
+def _export(version, service, time_zone, confirm_replace):
+	period_id, calendar_id = version["period_id"], version["calendar_id"]
+	with _calendar_operation(calendar_id, period_id) as generation_key, scheduling_transaction() as conn:
+		current = history.latest(period_id, version["kind"])
+		if not current or current["id"] != version["id"]:
+			raise ValueError("The selected publication has already changed.")
+		if calendar_id == get_app_state("vacation_calendar"):
+			raise ValueError("HH Vacation is read-only.")
+		period = get_period(period_id)
+		assignments = history.materialize(period_id, version["payload"])
+		validate_assignments(period_id, assignments)
 		generation = get_app_state(generation_key) or ""
 		existing = _list_existing_period_events(service, calendar_id, period)
 		desired = {}
@@ -132,19 +152,27 @@ def publish_period_to_calendar(
 		obsolete = sorted(existing.keys() - desired.keys())
 		if obsolete and not confirm_replace:
 			raise ValueError("Calendar events changed. Review the current events and confirm replacement.")
-
 		added = _write_assignment_events(service, calendar_id, desired, existing)
-		with scheduling_transaction():
-			if get_period(period_id)["required_count"] != period["required_count"] or not get_assignments(period_id).equals(assignments):
-				raise RuntimeError("The local schedule changed during publishing. Publish the latest schedule to finish Calendar cleanup.")
-			deleted = _delete_events(service, calendar_id, obsolete)
+		deleted = _delete_events(service, calendar_id, obsolete)
+		if version["kind"] == "publishing":
 			history.confirm(period_id, calendar_id, assignments)
-			if not previous:
-				with get_connection() as conn:
-					conn.executemany("INSERT INTO notifications(resident_id, message) VALUES (?, ?)",
-						[(int(rid), f"Call schedule published · {period['year']}-{period['month']:02d}")
-							for rid in assignments.resident_id.unique()])
+			conn.execute("DELETE FROM schedule_versions WHERE id=?", (version["id"],))
+			conn.executemany("INSERT INTO notifications(resident_id, message) VALUES (?, ?)",
+				[(int(rid), f"Call schedule published · {period['year']}-{period['month']:02d}")
+					for rid in assignments.resident_id.unique()])
 		return PublishResult(deleted_count=deleted, inserted_count=added, calendar_id=calendar_id)
+
+
+def retry_exports():
+	with get_connection() as conn:
+		pending = conn.execute("SELECT * FROM schedule_versions WHERE kind='publishing'").fetchall()
+	for version in pending:
+		try:
+			service = vacations.service_for("schedule", version["calendar_id"])
+			_export(version, service, DEFAULT_TIME_ZONE, confirm_replace=False)
+		except Exception:
+			# Preserve the reviewed version and surface pending months to the administrator.
+			continue
 
 
 def wipe_period_from_calendar(
@@ -160,7 +188,7 @@ def wipe_period_from_calendar(
 		raise ValueError("HH Vacation is read-only.")
 	service = service or get_calendar_service(auth_session)
 	with _calendar_operation(calendar_id, period_id) as generation_key:
-		if history.latest(period_id) or history.latest(period_id, "unverified"):
+		if history.latest(period_id) or history.latest(period_id, "unverified") or history.latest(period_id, "publishing"):
 			raise ValueError("Published schedules require affected resident approval.")
 		existing = _list_existing_period_events(service, calendar_id, get_period(period_id))
 		deleted = _delete_events(service, calendar_id, list(existing))
@@ -339,6 +367,8 @@ def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=
 		period = get_period(period_id)
 		frame = get_assignments(period_id)
 		events = _list_existing_period_events(service, calendar_id, period)
+		if history.latest(period_id, "publishing"):
+			raise ValueError("Complete the pending publication first.")
 		if not events and mark_draft and not history.latest(period_id):
 			conn.execute("DELETE FROM schedule_versions WHERE period_id=? AND kind='unverified'", (period_id,))
 			history.archive_draft(period_id)

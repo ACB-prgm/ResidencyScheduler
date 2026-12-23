@@ -28,6 +28,7 @@ with st.spinner("Loading month overview…"):
 	assignments = get_cached_assignments(period_id)
 	active_residents = get_cached_residents(active_only=True)
 	published = latest(period_id) is not None
+	exporting = latest(period_id, "publishing") is not None
 	needs_review = not published and not assignments.empty and latest(period_id, "unverified") is not None
 nights_in_month = calendar.monthrange(int(period["year"]), int(period["month"]))[1]
 total_assignments = nights_in_month * int(period["required_count"])
@@ -38,7 +39,9 @@ cols[1].metric("Residents per date", int(period["required_count"]))
 cols[2].metric("Staffing target", total_assignments, help="Total call slots to fill this month.")
 cols[3].metric("Active residents", len(active_residents))
 
-if published:
+if exporting:
+	st.caption("First publication pending. Check Google Calendar status in View and Generate Schedule.")
+elif published:
 	st.caption("Published to Google Calendar. Open View and Generate Schedule to review the schedule and any proposed changes.")
 elif needs_review:
 	st.caption("Calendar publication needs verification. Open View and Generate Schedule to review this month.")
@@ -47,7 +50,7 @@ elif assignments.empty:
 else:
 	st.caption(f"Draft with {len(assignments)} assignments. Open View and Generate Schedule to review it.")
 
-if can_manage_schedule and not published and not needs_review:
+if can_manage_schedule and not published and not needs_review and not exporting:
 	with st.expander("Month settings"):
 		with st.form("month_settings"):
 			required_count = st.number_input(
