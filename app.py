@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import streamlit as st
 
-from residency_scheduler.auth import active_resident_id, render_authenticated_sidebar, require_google_auth
+from residency_scheduler.calendar import vacations
+from residency_scheduler.auth import active_resident_id, is_administrator, render_authenticated_sidebar, require_google_auth
 from residency_scheduler import history, repository as repo
 from residency_scheduler.cache import ensure_database_initialized
 
@@ -15,9 +16,22 @@ st.set_page_config(
 ensure_database_initialized()
 auth_session = require_google_auth(render_sidebar=False)
 
-if not st.session_state.get("history_checked"):
+if st.session_state.get("opened_by") != auth_session["email"]:
+	with st.spinner("Checking vacation dates and schedule history…", show_time=True):
+		try:
+			vacations.sync()
+		except ValueError as exc:
+			st.session_state["sync_problem"] = str(exc)
+		else:
+			st.session_state.pop("sync_problem", None)
+		st.session_state["opened_by"] = auth_session["email"]
 	history.cleanup()
-	st.session_state["history_checked"] = True
+if st.session_state.get("sync_problem"):
+	st.warning(st.session_state["sync_problem"] if is_administrator(auth_session) else "Vacation refresh failed. Showing the last complete import.")
+if is_administrator(auth_session):
+	conflicts = repo.get_app_state("vacation_conflicts")
+	if conflicts:
+		st.warning(f"Published calls overlap HH Vacation on {conflicts}. Review coverage and request approval for corrections.")
 
 pages = [st.Page("pages/0_Home.py", title="Home")]
 pages.append(st.Page("pages/1_Residents.py", title="Residents"))

@@ -8,6 +8,7 @@ from datetime import date
 import pandas as pd
 from ortools.sat.python import cp_model
 
+from residency_scheduler.calendar import vacations
 from residency_scheduler.db import scheduling_transaction
 from residency_scheduler.repository import (
 	HARD_OFF_REQUEST_TYPES,
@@ -63,6 +64,10 @@ def _schedule_snapshot(period_id: int):
 
 
 def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int | None = None) -> SolverResult:
+	try:
+		vacations.sync()
+	except ValueError as exc:
+		return SolverResult("VACATION_SYNC_FAILED", [], None, [str(exc)])
 	with scheduling_transaction():
 		original = _schedule_snapshot(period_id)
 	period, residents, requests, rules, prior_history, _ = original

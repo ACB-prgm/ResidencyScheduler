@@ -5,10 +5,11 @@ from residency_scheduler import history, repository as repo
 from streamlit_calendar import calendar
 
 from residency_scheduler.auth import is_administrator, require_page_auth
+from residency_scheduler.calendar import vacations
 from residency_scheduler.calendar.google import (
 	find_existing_period_events,
 	has_calendar_scopes,
-	list_writable_calendars,
+	list_calendars,
 	publish_period_to_calendar,
 	reconcile,
 )
@@ -60,12 +61,12 @@ def _google_user_key(auth_session: dict) -> str:
 	return str(auth_session.get("google_sub") or auth_session.get("email") or "unknown")
 
 
-def _cached_writable_calendars(auth_session: dict):
+def _cached_calendars(auth_session: dict):
 	cache = st.session_state.get(GOOGLE_CALENDARS_CACHE_KEY) or {}
 	user_key = _google_user_key(auth_session)
 	if cache.get("user_key") == user_key:
 		return list(cache.get("calendars") or [])
-	calendars = list_writable_calendars(auth_session)
+	calendars = list_calendars(auth_session)
 	st.session_state[GOOGLE_CALENDARS_CACHE_KEY] = {
 		"user_key": user_key,
 		"calendars": calendars,
@@ -382,18 +383,50 @@ render_user_guide("View and Generate Schedule", """
 **Wipe current schedule** clears the working month before first publication. Recent drafts can be restored.
 After publication, every affected resident must approve a change. **ICS export** downloads a one-time copy.
 """)
-if can_manage_schedule and not published:
+if can_manage_schedule:
 	st.markdown("### Google Calendar publishing")
 	if not has_calendar_scopes(auth_session):
 		st.warning("Sign out and sign in again to grant Google Calendar access.")
 	else:
 		try:
-			calendars = _cached_writable_calendars(auth_session)
+			calendars = _cached_calendars(auth_session)
 		except Exception as exc:
 			st.error(f"Could not load Google calendars: {exc}")
 			calendars = []
 
-		if not calendars:
+		with st.expander("Calendar connections"):
+			st.caption("Connect once to refresh vacations and publish approved changes when any user opens the app. Access is encrypted and persists after sign-out.")
+			for role, label in (("vacation", "HH Vacation · read only"), ("schedule", "Automatic publication")):
+				st.markdown(f"**{label}**")
+				current = repo.get_app_state(role + "_calendar")
+				if current and repo.get_app_state(role + "_credential"):
+					st.caption(f"Connected · {current}")
+					if st.button("Disconnect", key="disconnect_" + role):
+						repo.set_app_state(role + "_credential", None)
+						st.rerun()
+				options = {f"{item['summary']} · {item['id']}": item for item in calendars
+					if (role == "vacation" and item["summary"].strip().casefold() == "hh vacation")
+					or (role == "schedule" and item["summary"].strip().casefold() != "hh vacation" and item["accessRole"] in {"owner", "writer"})}
+				if options:
+					choice = st.selectbox("Source" if role == "vacation" else "Publication calendar", list(options))
+					if st.button(f"Connect {role} calendar"):
+						try:
+							vacations.connect(role, options[choice], auth_session)
+							st.session_state.pop("opened_by", None)
+							st.rerun()
+						except ValueError as exc:
+							st.error(str(exc))
+				else:
+					st.info(f"Share the {role} calendar with the signed-in admin, then refresh.")
+			if st.button("Refresh connections and vacation dates"):
+				_clear_google_calendar_caches()
+				st.session_state.pop("opened_by", None)
+				st.rerun()
+		calendars = [item for item in calendars if item["accessRole"] in {"writer", "owner"}
+			and item["summary"].strip().casefold() != "hh vacation"]
+		if published:
+			st.caption("Published changes use the original schedule calendar after approval.")
+		elif not calendars:
 			st.info("No writable Google calendars were found for this account.")
 		else:
 			calendar_options = {

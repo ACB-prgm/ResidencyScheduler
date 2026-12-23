@@ -800,6 +800,8 @@ with monthly_tab:
 
 with dates_tab:
 	st.subheader("Automatic requests from HH Vacation")
+	last_sync = repo.get_app_state("vacation_sync")
+	st.caption(f"Last successful import · {last_sync[:16]} UTC" if last_sync else "Awaiting first calendar import.")
 	year_month = f"{default_date:%Y-%m}"
 	imported = repo.imported_requests(year_month)
 	if not imported.empty and owner_id is not None:

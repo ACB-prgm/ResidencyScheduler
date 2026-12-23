@@ -848,6 +848,17 @@ def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:
 					}
 				)
 
+	for vacation in imported_requests(month_start.strftime("%Y-%m")).itertuples():
+		base = dict(resident_id=int(vacation.resident_id), resident_name=vacation.resident_name,
+			source_id=0, updated_at=None)
+		for day in _date_range(max(month_start, date.fromisoformat(vacation.start_date)),
+				min(month_end, date.fromisoformat(vacation.end_date))):
+			rows.append(dict(base, work_date=day.isoformat(), request_type="vacation", priority="hard",
+				reason="HH Vacation", source="imported"))
+		if vacation.thursday in valid_dates:
+			rows.append(dict(base, work_date=vacation.thursday, request_type="prefer_work", priority="soft",
+				reason="Thursday before HH Vacation", source="derived"))
+
 	if not recurring.empty:
 		for preference in recurring.itertuples():
 			start = max(date.fromisoformat(str(preference.effective_start_date)), month_start)
@@ -1811,8 +1822,18 @@ def _validate_manual_changes(period_id: int, replacements: dict[int, int]) -> No
 	assignments = get_assignments(period_id)
 	changed = assignments[assignments["id"].isin(replacements)]
 	affected = set(changed["resident_id"]) | set(replacements.values())
+	assignments["resident_id"] = [replacements.get(row.id, row.resident_id) for row in assignments.itertuples()]
+	validate_assignments(period_id, assignments, affected)
+
+
+def validate_assignments(period_id, assignments, affected=None):
 	active = get_residents(active_only=True).set_index("id")
-	if not set(replacements.values()).issubset(active.index):
+	if affected is None:
+		affected = set(active.index)
+		expected = get_period(period_id)["required_count"]
+		if assignments.groupby("work_date").size().to_dict() != dict.fromkeys(period_dates(period_id), expected):
+			raise ValueError("Each night must have the required staffing.")
+	if not set(assignments["resident_id"]).issubset(active.index):
 		raise ValueError("Selected resident is not active.")
 
 	keys = set(period_dates(period_id))
@@ -1821,7 +1842,6 @@ def _validate_manual_changes(period_id: int, replacements: dict[int, int]) -> No
 	rules = get_schedule_rules(period_id)
 	rules = rules[rules["resident_id"].isin(active.index) & rules["priority"].eq("hard")]
 	away_dates = explicit_hard_rule_dates(rules, hard_work, dates)
-	assignments["resident_id"] = [replacements.get(row.id, row.resident_id) for row in assignments.itertuples()]
 
 	for resident_id in affected:
 		shifts = assignments.loc[assignments["resident_id"] == resident_id, "work_date"].astype(str)

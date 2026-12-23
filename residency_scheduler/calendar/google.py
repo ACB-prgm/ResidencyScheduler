@@ -16,8 +16,9 @@ from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
 from residency_scheduler import auth, history
+from residency_scheduler.calendar import vacations
 from residency_scheduler.db import get_connection, get_engine, scheduling_transaction
-from residency_scheduler.repository import get_app_state, get_assignments, get_period, period_dates, set_app_state
+from residency_scheduler.repository import validate_assignments, get_app_state, get_assignments, get_period, period_dates, set_app_state
 
 DEFAULT_TIME_ZONE = "America/Los_Angeles"
 APP_NAME = "residency_scheduler"
@@ -44,6 +45,11 @@ def get_calendar_service(auth_session: dict[str, Any]):
 
 
 def list_writable_calendars(auth_session: dict[str, Any], service=None) -> list[dict[str, Any]]:
+	return [item for item in list_calendars(auth_session, service)
+		if item["accessRole"] in {"writer", "owner"} and item["summary"].strip().casefold() != "hh vacation"]
+
+
+def list_calendars(auth_session, service=None):
 	service = service or get_calendar_service(auth_session)
 	calendars: list[dict[str, Any]] = []
 	page_token = None
@@ -54,7 +60,7 @@ def list_writable_calendars(auth_session: dict[str, Any], service=None) -> list[
 			.execute()
 		)
 		for item in response.get("items", []):
-			if item.get("accessRole") in {"owner", "writer"}:
+			if item.get("accessRole") in {"owner", "writer", "reader"}:
 				calendars.append(
 					{
 						"id": item.get("id", ""),
@@ -94,7 +100,10 @@ def publish_period_to_calendar(
 ) -> PublishResult:
 	if not auth.is_administrator(auth_session):
 		raise PermissionError("Only the administrator can change Google Calendar schedules.")
+	if calendar_id == get_app_state("vacation_calendar"):
+		raise ValueError("HH Vacation is read-only.")
 	service = service or get_calendar_service(auth_session)
+	vacations.sync()
 	with _calendar_operation(calendar_id, period_id) as generation_key:
 		with scheduling_transaction():
 			period = get_period(period_id)
@@ -108,6 +117,8 @@ def publish_period_to_calendar(
 			required = dict.fromkeys(period_dates(period_id), int(period["required_count"]))
 			if Counter(assignments["work_date"]) != required:
 				raise ValueError("Regenerate the schedule before publishing. Each night must have the required staffing.")
+
+			validate_assignments(period_id, assignments)
 
 		generation = get_app_state(generation_key) or ""
 		existing = _list_existing_period_events(service, calendar_id, period)
@@ -140,6 +151,8 @@ def wipe_period_from_calendar(
 ) -> PublishResult:
 	if not auth.is_administrator(auth_session):
 		raise PermissionError("Only the administrator can change Google Calendar schedules.")
+	if calendar_id == get_app_state("vacation_calendar"):
+		raise ValueError("HH Vacation is read-only.")
 	service = service or get_calendar_service(auth_session)
 	with _calendar_operation(calendar_id, period_id) as generation_key:
 		if history.latest(period_id) or history.latest(period_id, "unverified"):
