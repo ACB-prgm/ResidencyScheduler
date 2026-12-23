@@ -4,20 +4,20 @@ from fractions import Fraction
 from math import lcm
 
 
-# One configuration drives both category-fairness priority and displayed workload points.
-# The solver never minimizes the aggregate point total; it balances each category separately.
 SHIFT_CATEGORY_WEIGHTS = {
 	"weekday": 1.0,
-	"friday": 1.5,
+	"thursday": 0.5,
+	"friday": 2.0,
 	"saturday": 2.0,
-	"sunday": 1.5,
+	"sunday": 0.75,
+	"holiday": 2.5,
 }
 
 SHIFT_CATEGORY_BY_WEEKDAY = {
 	0: "weekday",
 	1: "weekday",
 	2: "weekday",
-	3: "weekday",
+	3: "thursday",
 	4: "friday",
 	5: "saturday",
 	6: "sunday",

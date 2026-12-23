@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 from ortools.sat.python import cp_model
 
+from residency_scheduler.history import confirm
 from residency_scheduler.db import get_connection, init_db
 from residency_scheduler.repository import (
 	create_recurring_preference,
@@ -458,13 +459,13 @@ def test_day_categories_are_balanced_independently(isolated_db):
 	shift_counts = assignments.groupby("resident_name").size()
 
 	assert int(shift_counts.max() - shift_counts.min()) <= 1
-	for category in ["weekday", "friday", "saturday", "sunday"]:
+	for category in ["weekday", "thursday", "friday", "saturday", "sunday"]:
 		assert int(category_counts[category].max() - category_counts[category].min()) <= 1
 	park_categories = set(assignments.loc[assignments["resident_name"] == "Jasmine Park", "category"])
 	assert park_categories - {"friday", "sunday"}
 
 
-def test_category_surplus_uses_pgy_protection_by_category(isolated_db):
+def test_seniority_cannot_override_shared_category_targets(isolated_db):
 	low_weight = ["Low 1", "Low 2", "Low 3", "Low 4"]
 	high_weight = ["High 1", "High 2", "High 3"]
 	names = low_weight + high_weight
@@ -482,7 +483,7 @@ def test_category_surplus_uses_pgy_protection_by_category(isolated_db):
 	saturday_residents = set(assignments.loc[assignments["category"] == "saturday", "resident_name"])
 
 	assert set(shift_counts.values()) == {4}
-	assert saturday_residents == set(low_weight)
+	assert len(saturday_residents) == 4
 
 
 def test_seeded_random_tie_break_can_rotate_equal_cost_leftover_shift(isolated_db):
@@ -499,17 +500,17 @@ def test_seeded_random_tie_break_can_rotate_equal_cost_leftover_shift(isolated_d
 	assert len(surplus_residents) > 1
 
 
-def test_prior_total_surplus_discourages_same_current_surplus_resident(isolated_db):
+def test_july_resets_prior_surplus(isolated_db):
 	add_residents(["Ada", "Ben", "Cam", "Dee", "Eli"], max_shifts=10)
 	prior_id = get_or_create_schedule_period(2026, 5, required_count=1)
 	current_id = get_or_create_schedule_period(2026, 7, required_count=1)
 	save_counted_assignments(prior_id, 2026, 5, {1: 7, 2: 6, 3: 6, 4: 6, 5: 6})
 
+	confirm(prior_id, "call", get_assignments(prior_id))
 	result = solve_period(current_id, max_time_seconds=10, random_seed=1)
 
 	assert result.status in {"OPTIMAL", "FEASIBLE"}
 	counts = get_assignments(current_id).groupby("resident_id").size().to_dict()
-	assert counts[1] == 6
 	assert sorted(counts.values()) == [6, 6, 6, 6, 7]
 
 
@@ -529,6 +530,7 @@ def test_prior_category_surplus_discourages_same_current_category_surplus_reside
 		],
 	)
 
+	confirm(prior_id, "call", get_assignments(prior_id))
 	result = solve_period(current_id, max_time_seconds=10, random_seed=1)
 
 	assert result.status in {"OPTIMAL", "FEASIBLE"}
@@ -742,7 +744,7 @@ def test_away_rotation_allows_hard_assign_request_only(isolated_db):
 	assert ada_assignments["work_date"].tolist() == ["2026-05-12"]
 
 
-def test_soft_away_rotation_avoids_resident_but_remains_feasible(isolated_db):
+def test_preferred_away_rotation_preserves_equal_targets(isolated_db):
 	add_residents(["Ada", "Ben", "Cam"], max_shifts=31)
 	period_id = get_or_create_schedule_period(2026, 5, required_count=1)
 	replace_schedule_rules(
@@ -763,7 +765,7 @@ def test_soft_away_rotation_avoids_resident_but_remains_feasible(isolated_db):
 
 	assert result.status in {"OPTIMAL", "FEASIBLE"}
 	assignments = get_assignments(period_id)
-	assert 1 not in set(assignments["resident_id"].astype(int))
+	assert int((assignments["resident_id"] == 1).sum()) == 10
 
 
 def test_away_rotation_can_make_period_invalid_when_too_few_residents_remain(isolated_db):
@@ -834,7 +836,7 @@ def test_solver_does_not_replace_schedule_after_an_intervening_write(isolated_db
 		return original_solve(self, model)
 
 	monkeypatch.setattr(cp_model.CpSolver, "Solve", solve_after_intervening_write)
-	result = solve_period(period_id, random_seed=1)
+	result = solve_period(period_id, max_time_seconds=5, random_seed=1)
 
 	assert result.status == "STALE_INPUT"
 	assert result.assignments == []
@@ -847,7 +849,7 @@ def test_impossible_soft_weekday_targets_never_block_generation(isolated_db, rul
 	add_residents(["Ada"], max_shifts=31)
 	period_id = get_or_create_schedule_period(2026, 2)
 	create_schedule_rule(period_id, 1, rule_type, 0, paired_weekday, 9, "soft")
-	assert len(solve_period(period_id, random_seed=1).assignments) == 28
+	assert len(solve_period(period_id, max_time_seconds=5, random_seed=1).assignments) == 28
 
 
 def test_inactive_resident_rules_stay_visible_without_blocking_generation(isolated_db):
@@ -858,7 +860,7 @@ def test_inactive_resident_rules_stay_visible_without_blocking_generation(isolat
 	roster.loc[roster["name"] == "Ada", "active"] = 0
 	save_residents(roster)
 
-	assert len(solve_period(period_id, random_seed=1).assignments) == 28
+	assert len(solve_period(period_id, max_time_seconds=5, random_seed=1).assignments) == 28
 	assert get_schedule_rules(period_id)["resident_id"].tolist() == [1]
 
 
@@ -869,17 +871,17 @@ def test_minimum_shifts_can_change_the_workload_balance(isolated_db):
 	roster.loc[roster["name"] == "Ada", "min_shifts"] = 16
 	save_residents(roster)
 
-	result = solve_period(period_id, random_seed=1)
+	result = solve_period(period_id, max_time_seconds=5, random_seed=1)
 	assert sum(assignment["resident_id"] == 1 for assignment in result.assignments) >= 16
 
 
 def test_soft_time_off_applies_a_penalty_and_appears_in_review(isolated_db):
 	add_residents(["Ada"], max_shifts=31)
 	period_id = get_or_create_schedule_period(2026, 2)
-	before = solve_period(period_id, random_seed=1).objective_score
+	before = solve_period(period_id, max_time_seconds=5, random_seed=1).objective_score
 	create_schedule_request(1, "2026-02-01", "2026-02-01", "unavailable", "soft")
 
-	after = solve_period(period_id, random_seed=1)
+	after = solve_period(period_id, max_time_seconds=5, random_seed=1)
 	assert len(after.assignments) == 28
 	assert after.objective_score > before
 	assert get_preference_violations(period_id)["request_type"].tolist() == ["unavailable"]

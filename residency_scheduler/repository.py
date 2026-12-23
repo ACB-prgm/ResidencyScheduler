@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+from collections import Counter
 from contextlib import contextmanager
 import json
 import re
@@ -11,11 +12,7 @@ import pandas as pd
 
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
 from residency_scheduler.db import get_connection, scheduling_transaction, seed_calendar_months
-from residency_scheduler.shift_categories import (
-	SHIFT_CATEGORY_BY_WEEKDAY,
-	SHIFT_CATEGORY_WEIGHTS,
-	SHIFT_WEIGHT_UNITS_BY_CATEGORY,
-)
+from residency_scheduler.shift_categories import SHIFT_CATEGORY_WEIGHTS, SHIFT_WEIGHT_SCALE
 
 
 HARD_UNAVAILABLE_TYPES = {"vacation", "unavailable", "approved_absence", "medical_leave"}
@@ -1175,49 +1172,18 @@ def get_prior_assignment_history(period_id: int, months: int = 3) -> pd.DataFram
 	if months < 1:
 		return pd.DataFrame(columns=columns)
 
-	selected_period_ids = []
-	cursor_month = date(int(period["year"]), int(period["month"]), 1)
-	with get_connection() as conn:
-		for _ in range(months):
-			cursor_month = _previous_month(cursor_month)
-			row = conn.execute(
-				"""
-				SELECT sp.id
-				FROM schedule_periods sp
-				WHERE sp.year = ?
-					AND sp.month = ?
-					AND EXISTS (
-						SELECT 1
-						FROM assignments a
-						WHERE a.period_id = sp.id
-					)
-				LIMIT 1
-				""",
-				(cursor_month.year, cursor_month.month),
-			).fetchone()
-			if row is not None:
-				selected_period_ids.append(int(row["id"]))
-
-	if not selected_period_ids:
-		return pd.DataFrame(columns=columns)
-
-	placeholders = ",".join("?" for _ in selected_period_ids)
-	history = read_sql(
-		f"""
-		SELECT sp.id AS period_id, sp.year, sp.month, a.resident_id, a.work_date
-		FROM schedule_periods sp
-		JOIN assignments a ON a.period_id = sp.id
-		WHERE sp.id IN ({placeholders})
-		ORDER BY sp.year, sp.month, a.work_date, a.resident_id
-		""",
-		tuple(selected_period_ids),
-	)
-	if not history.empty:
-		weekdays = pd.to_datetime(history["work_date"]).dt.weekday
-		history["shift_category"] = weekdays.map(SHIFT_CATEGORY_BY_WEEKDAY)
-		history["shift_point_units"] = history["shift_category"].map(SHIFT_WEIGHT_UNITS_BY_CATEGORY).astype(int)
-		history["shift_points"] = history["shift_category"].map(SHIFT_CATEGORY_WEIGHTS).astype(float)
-	return history[columns]
+	from residency_scheduler import fairness, history
+	rows = fairness.prior_calls(period, months)
+	policies = {}
+	for row in rows:
+		year = history.academic_year(date.fromisoformat(row["work_date"]))
+		if year not in policies:
+			policies[year] = fairness.policy(year)
+		weights, holidays = policies[year]
+		kind = fairness.category(row["work_date"], holidays)
+		row.update(shift_category=kind, shift_points=weights[kind],
+			shift_point_units=weights[kind] * SHIFT_WEIGHT_SCALE)
+	return pd.DataFrame(rows, columns=columns)
 
 
 def _validate_resident_colors(df: pd.DataFrame) -> None:
@@ -1387,7 +1353,7 @@ def _next_resident_color(used_colors: set[str], resident_id: int) -> str:
 
 
 @scheduling_transaction()
-def save_assignments(period_id: int, assignments: Iterable[dict]) -> None:
+def save_assignments(period_id: int, assignments: Iterable[dict], *, archive=True) -> None:
 	rows = [
 		(
 			period_id,
@@ -1408,8 +1374,9 @@ def save_assignments(period_id: int, assignments: Iterable[dict]) -> None:
 			""",
 			rows,
 		)
-		from residency_scheduler.history import archive_draft
-		archive_draft(period_id)
+		if archive:
+			from residency_scheduler.history import archive_draft
+			archive_draft(period_id)
 
 
 @scheduling_transaction()
@@ -1579,87 +1546,35 @@ def record_solver_run(period_id: int, solver_status: str, objective_score: float
 
 
 def get_workload_summary(period_id: int) -> pd.DataFrame:
-	assignments = get_assignments(period_id)
-	return _summarize_workload_assignments(assignments)
+	return get_workload_summary_for_scope(period_id, "Month")
 
 
-def get_workload_summary_for_scope(period_id: int, scope: str) -> pd.DataFrame:
+def get_workload_summary_for_scope(period_id: int, scope: str, assignments=None) -> pd.DataFrame:
+	from residency_scheduler import fairness, history
 	period = get_period(period_id)
-	_, month_end = period_date_bounds(period_id)
-	scope_key = str(scope).strip().lower()
-	if scope_key == "month":
-		month_start, _ = period_date_bounds(period_id)
-		start_date = date.fromisoformat(month_start)
-	elif scope_key == "l3m":
-		selected_month = date(int(period["year"]), int(period["month"]), 1)
-		start_date = _previous_month(_previous_month(selected_month))
-	elif scope_key in {"academic ytd", "ytd"}:
-		year = int(period["year"])
-		start_date = date(year - int(period["month"] < 7), 7, 1)
-	else:
+	scope_key = scope.strip().lower()
+	if scope_key not in {"academic ytd", "ytd", "l3m", "month"}:
 		raise ValueError("Workload scope must be Month, L3M, or Academic YTD.")
-
-	assignments = read_sql(
-		"""
-		SELECT a.id, a.period_id, a.work_date, a.resident_id, r.name AS resident_name,
-			r.email AS resident_email,
-			r.color AS resident_color,
-			CASE
-				WHEN CAST(ROUND(r.weight) AS INTEGER) < 1 THEN 1
-				WHEN CAST(ROUND(r.weight) AS INTEGER) > 5 THEN 5
-				ELSE CAST(ROUND(r.weight) AS INTEGER)
-			END AS resident_pgy,
-			a.source, a.is_locked
-		FROM assignments a
-		JOIN residents r ON r.id = a.resident_id
-		WHERE a.work_date >= ? AND a.work_date <= ?
-		ORDER BY a.work_date, r.name
-		""",
-		(start_date.isoformat(), month_end),
-	)
-	return _summarize_workload_assignments(assignments)
-
-
-def _summarize_workload_assignments(assignments: pd.DataFrame) -> pd.DataFrame:
-	if assignments.empty:
-		return pd.DataFrame(
-			columns=[
-				"resident_name",
-				"total_shifts",
-				"weekday_shifts",
-				"friday_shifts",
-				"saturday_shifts",
-				"sunday_shifts",
-				"workload_points",
-				"hard_assigned_shifts",
-				"manual_shifts",
-			]
-		)
-
-	work_dates = pd.to_datetime(assignments["work_date"])
-	shift_categories = work_dates.dt.weekday.map(SHIFT_CATEGORY_BY_WEEKDAY)
-	assignments = assignments.assign(
-		is_weekday=shift_categories.eq("weekday"),
-		is_friday=shift_categories.eq("friday"),
-		is_saturday=shift_categories.eq("saturday"),
-		is_sunday=shift_categories.eq("sunday"),
-		workload_points=shift_categories.map(SHIFT_CATEGORY_WEIGHTS).astype(float),
-	)
-	return (
-		assignments.groupby("resident_name")
-		.agg(
-			total_shifts=("id", "count"),
-			weekday_shifts=("is_weekday", "sum"),
-			friday_shifts=("is_friday", "sum"),
-			saturday_shifts=("is_saturday", "sum"),
-			sunday_shifts=("is_sunday", "sum"),
-			workload_points=("workload_points", "sum"),
-			hard_assigned_shifts=("is_locked", "sum"),
-			manual_shifts=("source", lambda values: int((values == "manual").sum())),
-		)
-		.reset_index()
-		.sort_values(["workload_points", "total_shifts", "resident_name"], ascending=[False, False, True])
-	)
+	if assignments is None:
+		assignments = get_assignments(period_id)
+	rows = assignments.to_dict("records")
+	if scope_key != "month":
+		rows.extend(fairness.prior_calls(period, 2 if scope_key == "l3m" else None))
+	by_year = {}
+	for item in rows:
+		year = history.academic_year(date.fromisoformat(item["work_date"]))
+		by_year.setdefault(year, []).append(item)
+	totals = Counter()
+	for year, calls in by_year.items():
+		totals.update(fairness.counts(calls, *fairness.policy(year)))
+	summary = []
+	for resident in get_residents(active_only=True).itertuples():
+		own = [r for r in rows if r["resident_id"] == resident.id]
+		summary.append(dict(resident_name=resident.name, total_shifts=len(own),
+			**{k + "_shifts": totals[resident.id, k] for k in SHIFT_CATEGORY_WEIGHTS},
+			workload_points=totals[resident.id, "points"], hard_assigned_shifts=sum(r["is_locked"] for r in own),
+			manual_shifts=sum(r["source"] == "manual" for r in own)))
+	return pd.DataFrame(summary)
 
 
 def get_preference_violations(period_id: int) -> pd.DataFrame:

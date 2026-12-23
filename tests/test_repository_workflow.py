@@ -912,12 +912,16 @@ def test_prior_assignment_history_skips_missing_months_with_single_month_periods
 	)
 	save_assignments(august_id, [{"work_date": "2026-08-02", "resident_id": 2}])
 
+	from residency_scheduler.history import confirm
+	assert get_prior_assignment_history(current_id, months=3).empty
+	for pid in [june_id, august_id]:
+		confirm(pid, "call", get_assignments(pid))
 	history = get_prior_assignment_history(current_id, months=3)
 
 	assert set(history["period_id"].astype(int)) == {june_id, august_id}
 	assert july_id not in set(history["period_id"].astype(int))
 	assert history.loc[history["work_date"] == "2026-06-05", "shift_category"].iloc[0] == "friday"
-	assert history.loc[history["work_date"] == "2026-06-05", "shift_point_units"].iloc[0] == 3
+	assert history.loc[history["work_date"] == "2026-06-05", "shift_point_units"].iloc[0] == 8
 	assert history.loc[history["work_date"] == "2026-06-06", "shift_category"].iloc[0] == "saturday"
 	assert history.loc[history["work_date"] == "2026-06-06", "shift_points"].iloc[0] == 2.0
 	assert history.loc[history["work_date"] == "2026-06-08", "shift_category"].iloc[0] == "weekday"
@@ -951,7 +955,7 @@ def test_workload_summary_counts_shift_categories_and_points(isolated_db):
 	assert int(ada["friday_shifts"]) == 1
 	assert int(ada["saturday_shifts"]) == 0
 	assert int(ada["sunday_shifts"]) == 0
-	assert float(ada["workload_points"]) == 2.5
+	assert float(ada["workload_points"]) == 3.0
 	assert int(ben["saturday_shifts"]) == 1
 	assert float(ben["workload_points"]) == 2.0
 
@@ -976,6 +980,9 @@ def test_workload_summary_scope_supports_l3m_and_academic_ytd(isolated_db):
 	save_assignments(july_id, [{"work_date": "2026-07-06", "resident_id": 2}])
 	save_assignments(august_id, [{"work_date": "2026-08-07", "resident_id": 2}])
 
+	from residency_scheduler.history import confirm
+	for pid in [january_id, may_id, june_id, july_id, august_id]:
+		confirm(pid, "call", get_assignments(pid))
 	month = get_workload_summary_for_scope(august_id, "Month")
 	l3m = get_workload_summary_for_scope(august_id, "L3M")
 	next_january_id = get_or_create_schedule_period(2027, 1)
@@ -988,9 +995,9 @@ def test_workload_summary_scope_supports_l3m_and_academic_ytd(isolated_db):
 	assert int(month["total_shifts"].sum()) == 1
 	assert int(l3m["total_shifts"].sum()) == 3
 	assert int(academic_ytd["total_shifts"].sum()) == 2
-	assert float(month["workload_points"].sum()) == 1.5
-	assert float(l3m["workload_points"].sum()) == 4.0
-	assert float(academic_ytd["workload_points"].sum()) == 2.5
+	assert float(month["workload_points"].sum()) == 2.0
+	assert float(l3m["workload_points"].sum()) == 5.0
+	assert float(academic_ytd["workload_points"].sum()) == 3.0
 	assert int(l3m.loc[l3m["resident_name"] == "Ada", "total_shifts"].iloc[0]) == 1
 	assert int(l3m.loc[l3m["resident_name"] == "Ben", "total_shifts"].iloc[0]) == 2
 

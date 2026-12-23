@@ -2,23 +2,23 @@ from __future__ import annotations
 
 import calendar
 import random
+import time
 from dataclasses import dataclass
 from datetime import date
 
 import pandas as pd
 from ortools.sat.python import cp_model
 
+from residency_scheduler import fairness, history, repository as repo
 from residency_scheduler.calendar import vacations
 from residency_scheduler.db import scheduling_transaction
 from residency_scheduler.repository import (
 	HARD_OFF_REQUEST_TYPES,
-	HARD_WORK_REQUEST_TYPES,
 	SCHEDULE_RULE_TYPES,
 	explicit_hard_rule_dates,
 	get_assignments,
 	get_expanded_schedule_requests,
 	get_period,
-	get_prior_assignment_history,
 	get_residents,
 	get_schedule_rules,
 	hard_request_groups,
@@ -26,22 +26,8 @@ from residency_scheduler.repository import (
 	save_assignments,
 	weekday_rule_groups,
 )
-from residency_scheduler.shift_categories import (
-	SHIFT_WEIGHT_UNITS_BY_CATEGORY,
-	shift_category_for_weekday,
-)
 
-# Raw count balance remains the first fairness tier. Categories are then balanced independently;
-# category weights control the relative cost of an imbalance, not an aggregate points target.
-TOTAL_FAIR_DISTRIBUTION_PENALTY = 5000
-CATEGORY_FAIR_DISTRIBUTION_PENALTY = 500
-TOTAL_SURPLUS_WEIGHT_PENALTY = 50
-CATEGORY_SURPLUS_WEIGHT_PENALTY = 15
-ROLLING_TOTAL_SURPLUS_PENALTY = 800
-ROLLING_CATEGORY_SURPLUS_PENALTY = 300
 RANDOM_TIE_BREAK_MAX = 100
-SOFT_AWAY_ROTATION_PENALTY = 100000
-MIN_SHIFT_SHORTFALL_PENALTY = 25000
 
 
 @dataclass(frozen=True)
@@ -53,12 +39,15 @@ class SolverResult:
 
 
 def _schedule_snapshot(period_id: int):
+	period = get_period(period_id)
+	first = date(period["year"], period["month"], 1)
+	spacings = repo.read_sql("SELECT key, value FROM app_state WHERE substr(key,1,8)='spacing:'")
 	return (
-		get_period(period_id),
+		(period, fairness.policy(history.academic_year(first)), fairness.prior_calls(period),
+			fairness.prior_calls(period, months=1), dict(zip(spacings.key, spacings.value))),
 		get_residents(active_only=True),
 		get_expanded_schedule_requests(period_id),
 		get_schedule_rules(period_id).sort_values("id").reset_index(drop=True),
-		get_prior_assignment_history(period_id, months=3),
 		get_assignments(period_id),
 	)
 
@@ -70,7 +59,9 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 		return SolverResult("VACATION_SYNC_FAILED", [], None, [str(exc)])
 	with scheduling_transaction():
 		original = _schedule_snapshot(period_id)
-	period, residents, requests, rules, prior_history, _ = original
+	(period, (weights, holidays), prior, previous, settings), residents, requests, rules, _ = original
+	past = fairness.counts(prior, weights, holidays)
+	choices = {rid: settings.get(f"spacing:{rid}", "default") for rid in residents.id}
 	rules = rules[rules["resident_id"].isin(residents["id"])].assign(
 		rule_type=lambda frame: frame["rule_type"].str.lower(),
 		priority=lambda frame: frame["priority"].str.lower(),
@@ -124,92 +115,42 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 		if pd.notna(row.max_shifts):
 			model.Add(sum(works[(int(row.id), work_date)] for work_date in date_keys) <= int(row.max_shifts))
 
-	objective_terms = []
-
 	total_required_shifts = len(date_keys) * required_count
-	total_shift_counts = {
-		resident_id: sum(works[(resident_id, work_date)] for work_date in date_keys)
-		for resident_id in resident_ids
-	}
+	total_shift_counts = {rid: sum(works[rid, day] for day in date_keys) for rid in resident_ids}
+	minimums = []
 	for row in residents.itertuples():
-		if pd.notna(row.min_shifts) and int(row.min_shifts) > 0:
+		if pd.notna(row.min_shifts) and row.min_shifts > 0:
 			target = min(int(row.min_shifts), len(date_keys))
 			shortfall = model.NewIntVar(0, target, f"minimum_shortfall_{row.id}")
-			model.Add(shortfall >= target - total_shift_counts[int(row.id)])
-			objective_terms.append(shortfall * MIN_SHIFT_SHORTFALL_PENALTY)
-	total_surplus = _add_distribution_objective(
-		model=model,
-		objective_terms=objective_terms,
-		residents=residents,
-		counts_by_resident=total_shift_counts,
-		total_required=total_required_shifts,
-		max_count=len(date_keys),
-		prefix="total",
-		fair_distribution_penalty=TOTAL_FAIR_DISTRIBUTION_PENALTY,
-		surplus_weight_penalty=TOTAL_SURPLUS_WEIGHT_PENALTY,
-	)
+			model.Add(shortfall >= target - total_shift_counts[row.id])
+			minimums.append(shortfall)
 
-	category_surplus: dict[str, dict[int, cp_model.IntVar]] = {}
-	for category, multiplier_units in SHIFT_WEIGHT_UNITS_BY_CATEGORY.items():
-		category_dates = [
-			d.isoformat()
-			for d in dates
-			if shift_category_for_weekday(d.weekday()) == category
-		]
-		category_shift_counts = {
-			resident_id: sum(works[(resident_id, work_date)] for work_date in category_dates)
-			for resident_id in resident_ids
-		}
-		category_surplus[category] = _add_distribution_objective(
-			model=model,
-			objective_terms=objective_terms,
-			residents=residents,
-			counts_by_resident=category_shift_counts,
-			total_required=len(category_dates) * required_count,
-			max_count=len(category_dates),
-			prefix=f"category_{category}",
-			fair_distribution_penalty=CATEGORY_FAIR_DISTRIBUTION_PENALTY * multiplier_units,
-			surplus_weight_penalty=CATEGORY_SURPLUS_WEIGHT_PENALTY * multiplier_units,
-		)
+	vacation = []
+	contenders = requests[requests["source"] == "derived"]
+	for day, group in contenders.groupby("work_date"):
+		def rank(row):
+			junior = vacations.surname(row.resident_name) not in {"ruiz", "park", "reddy"}
+			return junior, past[row.resident_id, "thursday"], round(past[row.resident_id, "points"], 2)
+		ranks = sorted({rank(row) for row in group.itertuples()})
+		for row in group.itertuples():
+			vacation.append((1 - works[row.resident_id, day]) * (len(contenders)**2 + 1 + len(ranks) - ranks.index(rank(row))))
 
-	_add_rolling_surplus_objective(
-		objective_terms=objective_terms,
-		resident_ids=resident_ids,
-		prior_history=prior_history,
-		total_surplus=total_surplus,
-		category_surplus=category_surplus,
-	)
-
+	primary, secondary = [], []
 	for row in requests.itertuples():
-		request_type = str(row.request_type).lower()
-		priority = str(row.priority).lower()
-		resident_id = int(row.resident_id)
-		work_date = str(row.work_date)
-		if priority != "soft" or (resident_id, work_date) not in works:
+		if row.priority != "soft" or row.source == "derived":
 			continue
-		if request_type in HARD_OFF_REQUEST_TYPES:
-			objective_terms.append(works[(resident_id, work_date)] * 100)
-		elif request_type in HARD_WORK_REQUEST_TYPES:
-			objective_terms.append((1 - works[(resident_id, work_date)]) * 10)
-
+		shift = works[row.resident_id, row.work_date]
+		miss = shift if row.request_type in HARD_OFF_REQUEST_TYPES else 1 - shift
+		terms = secondary if choices[row.resident_id] in {"spread", "group"} else primary
+		terms.append(miss * (2 if row.request_type in HARD_OFF_REQUEST_TYPES else 1))
 	for row in rules.itertuples():
-		if str(row.rule_type).lower() == "away_rotation" and str(row.priority).lower() == "soft":
-			resident_id = int(row.resident_id)
-			for work_date in date_keys:
-				objective_terms.append(works[(resident_id, work_date)] * SOFT_AWAY_ROTATION_PENALTY)
-
-	for resident_id in resident_ids:
-		for first, second in zip(date_keys, date_keys[1:]):
-			back_to_back = model.NewBoolVar(f"back_to_back_{resident_id}_{first}_{second}")
-			model.AddBoolAnd([works[(resident_id, first)], works[(resident_id, second)]]).OnlyEnforceIf(back_to_back)
-			model.AddBoolOr([works[(resident_id, first)].Not(), works[(resident_id, second)].Not()]).OnlyEnforceIf(back_to_back.Not())
-			objective_terms.append(back_to_back * 40)
+		if row.rule_type == "away_rotation" and row.priority == "soft":
+			primary.append(total_shift_counts[row.resident_id])
 
 	for row in rules.itertuples():
 		if row.rule_type == "away_rotation":
 			continue
 		resident_id = int(row.resident_id)
-		target_count = int(row.target_count)
 		for group_index, group in enumerate(weekday_rule_groups(row, dates)):
 			target_count = 0 if row.rule_type == "city_of_hope" and group_index == 3 else int(row.target_count)
 			group_terms = []
@@ -228,26 +169,21 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 				bound = max(target_count, abs(len(group) - target_count))
 				deviation = model.NewIntVar(0, bound, f"rule_deviation_{row.id}_{group_index}")
 				model.AddAbsEquality(deviation, total - target_count)
-				objective_terms.append(deviation * 60)
+				primary.append(deviation)
 
-	random_terms = _random_tie_break_terms(
-		works=works,
-		resident_ids=resident_ids,
-		date_keys=date_keys,
-		total_required=total_required_shifts,
-		random_seed=random_seed,
-	)
-	random_upper_bound = total_required_shifts * RANDOM_TIE_BREAK_MAX
-	model.Minimize(sum(objective_terms) * (random_upper_bound + 1) + sum(random_terms))
-
-	solver = cp_model.CpSolver()
-	solver.parameters.max_time_in_seconds = max_time_seconds
-	solver.parameters.num_search_workers = 1
-	status = solver.Solve(model)
-	status_name = solver.StatusName(status)
-
-	if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-		result = SolverResult(status_name, [], None, ["No feasible schedule found. Review hard requests, rules, and max shift limits."])
+	balance, burden = _annual_objectives(model, works, resident_ids, date_keys, required_count, past, weights, holidays)
+	strong, ordinary = _spacing(model, works, residents, date_keys, previous, choices, required_count)
+	random_terms = _random_tie_break_terms(works, resident_ids, date_keys, total_required_shifts, random_seed)
+	seniority = sum(int(row.weight) * total_shift_counts[row.id] for row in residents.itertuples())
+	tiebreak = seniority * (total_required_shifts * RANDOM_TIE_BREAK_MAX + 1) + sum(random_terms)
+	objectives = [sum(vacation), sum(minimums), balance, burden, sum(primary) * 100 + sum(strong),
+		sum(secondary), sum(ordinary), tiebreak]
+	status_name, solver, score = _optimize(model, works, objectives, max_time_seconds, random_seed)
+	if solver is None:
+		warning = "No feasible schedule found. Review required requests, monthly rules and shift limits."
+		if rules.rule_type.eq("city_of_hope").any():
+			warning += " City of Hope requires one available Friday and following Saturday, with every other day off."
+		result = SolverResult(status_name, [], None, [warning])
 		record_solver_run(period_id, result.status, result.objective_score, result.warnings)
 		return result
 
@@ -266,13 +202,16 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 					}
 				)
 
+	_refine_gaps(assignments, requests, rules, choices, previous, holidays, required_count)
 	with scheduling_transaction():
 		current = _schedule_snapshot(period_id)
 		if original[0] != current[0] or any(not before.equals(after) for before, after in zip(original[1:], current[1:])):
 			result = SolverResult("STALE_INPUT", [], None, ["The schedule or its inputs changed during generation. Run the scheduler again."])
 		else:
 			save_assignments(period_id, assignments)
-			result = SolverResult(status_name, assignments, float(solver.ObjectiveValue()), [])
+			missed = [f"{row.resident_name} missed the pre-vacation Thursday on {row.work_date}."
+				for row in contenders.itertuples() if not solver.Value(works[row.resident_id, row.work_date])]
+			result = SolverResult(status_name, assignments, float(score), missed)
 		record_solver_run(period_id, result.status, result.objective_score, result.warnings)
 	return result
 
@@ -282,96 +221,156 @@ def _month_dates(year: int, month: int) -> list[date]:
 	return [date(int(year), int(month), day) for day in range(1, last_day + 1)]
 
 
-def _add_distribution_objective(
-	model: cp_model.CpModel,
-	objective_terms: list,
-	residents: pd.DataFrame,
-	counts_by_resident: dict[int, cp_model.LinearExpr],
-	total_required: int,
-	max_count: int,
-	prefix: str,
-	fair_distribution_penalty: int,
-	surplus_weight_penalty: int,
-) -> dict[int, cp_model.IntVar]:
-	resident_count = len(counts_by_resident)
-	base = total_required // resident_count
-	ceiling = base + (1 if total_required % resident_count else 0)
-	surplus_by_resident = {}
-
-	for row in residents.itertuples():
-		resident_id = int(row.id)
-		count = counts_by_resident[resident_id]
-		under_base = model.NewIntVar(0, max_count, f"{prefix}_under_base_{resident_id}")
-		over_ceiling = model.NewIntVar(0, max_count, f"{prefix}_over_ceiling_{resident_id}")
-		surplus = model.NewIntVar(0, max_count, f"{prefix}_surplus_{resident_id}")
-
-		model.Add(under_base >= base - count)
-		model.Add(over_ceiling >= count - ceiling)
-		model.Add(surplus >= count - base)
-		surplus_by_resident[resident_id] = surplus
-
-		objective_terms.append(under_base * fair_distribution_penalty)
-		objective_terms.append(over_ceiling * fair_distribution_penalty)
-		objective_terms.append(surplus * _weight_penalty(row.weight, surplus_weight_penalty))
-	return surplus_by_resident
+def _balance_cost(model, counts, prior, total, maximum, label):
+	"""Convex cost with zero penalty for both nearest integer shares."""
+	base = (sum(prior.values()) + total) // len(counts)
+	terms = []
+	for rid, count in counts.items():
+		delta = prior[rid] + count - base
+		limit = max(abs(prior[rid] - base), abs(prior[rid] + maximum - base))
+		cost = model.NewIntVar(0, limit * (limit + 1), f"{label}_cost_{rid}")
+		# Supporting lines of x(x-1) on the attainable integer range.
+		for k in range(prior[rid] - base, prior[rid] + maximum - base):
+			model.Add(cost >= 2 * k * delta - k * (k + 1))
+		terms.append(cost)
+	return sum(terms)
 
 
-def _add_rolling_surplus_objective(
-	objective_terms: list,
-	resident_ids: list[int],
-	prior_history: pd.DataFrame,
-	total_surplus: dict[int, cp_model.IntVar],
-	category_surplus: dict[str, dict[int, cp_model.IntVar]],
-) -> None:
-	if prior_history.empty:
-		return
-
-	prior_total_surplus = _historical_surplus_counts(prior_history, resident_ids)
-	prior_category_surplus = {
-		category: _historical_surplus_counts(prior_history, resident_ids, category=category)
-		for category in category_surplus
-	}
-
-	for resident_id in resident_ids:
-		total_penalty = prior_total_surplus.get(resident_id, 0) * ROLLING_TOTAL_SURPLUS_PENALTY
-		if total_penalty and resident_id in total_surplus:
-			objective_terms.append(total_surplus[resident_id] * total_penalty)
-
-		for category, current_surplus in category_surplus.items():
-			category_penalty = (
-				prior_category_surplus[category].get(resident_id, 0)
-				* ROLLING_CATEGORY_SURPLUS_PENALTY
-				* SHIFT_WEIGHT_UNITS_BY_CATEGORY[category]
-			)
-			if category_penalty and resident_id in current_surplus:
-				objective_terms.append(current_surplus[resident_id] * category_penalty)
-
-
-def _historical_surplus_counts(
-	prior_history: pd.DataFrame,
-	resident_ids: list[int],
-	category: str | None = None,
-) -> dict[int, int]:
-	surplus_counts = {resident_id: 0 for resident_id in resident_ids}
-	resident_count = len(resident_ids)
-	if resident_count == 0:
-		return surplus_counts
-
-	history = prior_history.copy()
-	if category is not None:
-		history = history[history["shift_category"] == category]
-	if history.empty:
-		return surplus_counts
-
-	for _, month_assignments in history.groupby(["year", "month", "period_id"]):
-		total_required = len(month_assignments)
-		counts = month_assignments["resident_id"].astype(int).value_counts().to_dict()
-		if total_required == 0:
+def _annual_objectives(model, works, ids, days, required, past, weights, holidays):
+	balance = []
+	points = {rid: round(past[rid, "points"] * 100) for rid in ids}
+	total_points = sum(points.values())
+	for kind in [*weights, "total"]:
+		keys = [day for day in days if kind == "total" or fairness.category(day, holidays) == kind]
+		if not keys:
 			continue
-		base = total_required // resident_count
-		for resident_id in resident_ids:
-			surplus_counts[resident_id] += max(0, counts.get(resident_id, 0) - base)
-	return surplus_counts
+		counts = {rid: sum(works[rid, day] for day in keys) for rid in ids}
+		prior = {rid: past[rid, kind] for rid in ids}
+		balance.append(_balance_cost(model, counts, prior, required * len(keys), len(keys), kind))
+		if kind != "total":
+			units = round(weights[kind] * 100)
+			total_points += units * required * len(keys)
+			for rid in ids:
+				points[rid] += counts[rid] * units
+	deviations = []
+	for rid in ids:
+		diff = model.NewIntVar(0, total_points * len(ids), f"points_{rid}")
+		model.AddAbsEquality(diff, points[rid] * len(ids) - total_points)
+		deviations.append(diff)
+	return sum(balance), sum(deviations)
+
+
+def _refine_gaps(assignments, requests, rules, choices, previous, holidays, required):
+	"""Improve a time-limited solution by trading unrestricted dates of the same type."""
+	fixed = {(row.resident_id, row.work_date) for row in requests.itertuples()}
+	restricted = set(rules.resident_id)
+	horizon = min(15, max(4, len(choices) * 2 // required))
+	days = {rid: set() for rid in choices}
+	for item in [*previous, *assignments]:
+		if item["resident_id"] in days:
+			days[item["resident_id"]].add(date.fromisoformat(item["work_date"]).toordinal())
+	free = [item for item in assignments if item["resident_id"] not in restricted
+		and (item["resident_id"], item["work_date"]) not in fixed]
+
+	def delta(rid, old, new):
+		gain = sum(max(0, horizon - abs(day - new)) ** 2 - max(0, horizon - abs(day - old)) ** 2
+			for day in days[rid] if day != old)
+		if choices[rid] == "group":
+			gain = -gain
+		return gain if choices[rid] in {"group", "spread"} else 0, gain
+
+	by_type = {}
+	for item in free:
+		by_type.setdefault(fairness.category(item["work_date"], holidays), []).append(item)
+	for _ in range(len(free)):
+		best = (0, 0)
+		for group in by_type.values():
+			for i, a in enumerate(group):
+				for b in group[i+1:]:
+					x, y = a["resident_id"], b["resident_id"]
+					left, right = a["work_date"], b["work_date"]
+					if x == y or (x, right) in fixed or (y, left) in fixed:
+						continue
+					d, e = date.fromisoformat(left).toordinal(), date.fromisoformat(right).toordinal()
+					if e in days[x] or d in days[y]:
+						continue
+					change = tuple(sum(pair) for pair in zip(delta(x, d, e), delta(y, e, d)))
+					if change < best:
+						best, trade = change, (a, b, x, y, d, e)
+		if best == (0, 0):
+			break
+		a, b, x, y, d, e = trade
+		a["resident_id"], b["resident_id"] = y, x
+		days[x].remove(d)
+		days[y].remove(e)
+		days[x].add(e)
+		days[y].add(d)
+
+
+def _spacing(model, works, residents, days, previous, choices, required):
+	strong, ordinary = [], []
+	for row in residents.itertuples():
+		rid = row.id
+		mode = choices.get(rid, "default")
+		target = strong if mode in {"spread", "group"} else ordinary
+		sign = -1 if mode == "group" else 1
+		horizon = min(15, max(4, (len(residents) * 2) // required))
+		last_dates = [date.fromisoformat(item["work_date"]) for item in previous if item["resident_id"] == rid]
+		for index, day in enumerate(days):
+			for past_day in last_dates:
+				gap = (date.fromisoformat(day) - past_day).days
+				if gap < horizon:
+					target.append(sign * (horizon - gap) ** 2 * works[rid, day])
+			if pd.notna(row.max_shifts) and row.max_shifts <= 1:
+				continue
+			for gap in range(1, min(horizon, len(days) - index)):
+				pair = model.NewBoolVar(f"gap_{rid}_{index}_{gap}")
+				model.AddMinEquality(pair, [works[rid, day], works[rid, days[index + gap]]])
+				target.append(sign * (horizon - gap) ** 2 * pair)
+	return strong, ordinary
+
+
+def _optimize(model, works, objectives, seconds, seed):
+	"""Constrain each achieved cost before considering the next priority."""
+	deadline = time.monotonic() + seconds
+	best = None
+	optimal = True
+	score = 0
+	for index, objective in enumerate(objectives):
+		if isinstance(objective, int):
+			continue
+		remaining = deadline - time.monotonic()
+		if remaining <= 0:
+			optimal = False
+			break
+		model.Minimize(objective)
+		solver = cp_model.CpSolver()
+		# Reserve nearly all remaining time for spacing before breaking ordinary ties.
+		if index == len(objectives) - 2:
+			solver.parameters.max_time_in_seconds = max(remaining * 0.8, remaining - 1)
+		elif index == len(objectives) - 1:
+			solver.parameters.max_time_in_seconds = min(remaining, 1)
+		else:
+			solver.parameters.max_time_in_seconds = remaining / (len(objectives) - index)
+		solver.parameters.num_search_workers = 1
+		if seed is not None:
+			solver.parameters.random_seed = seed
+		status = solver.Solve(model)
+		if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+			if best is None:
+				return solver.StatusName(status), None, None
+			optimal = False
+			break
+		best = solver
+		optimal &= status == cp_model.OPTIMAL
+		value = solver.Value(objective)
+		score += value
+		if index + 1 < len(objectives):
+			model.Add(objective <= value)
+			model.ClearHints()
+			for var in works.values():
+				model.AddHint(var, solver.Value(var))
+	return "OPTIMAL" if optimal else "FEASIBLE", best, score
 
 
 def _random_tie_break_terms(
@@ -389,12 +388,6 @@ def _random_tie_break_terms(
 		for resident_id in resident_ids
 		for work_date in date_keys
 	]
-
-
-def _weight_penalty(weight, multiplier: int) -> int:
-	if pd.isna(weight):
-		return multiplier
-	return max(1, int(round(float(weight) * multiplier)))
 
 
 def _validate_inputs(
