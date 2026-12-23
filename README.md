@@ -1,6 +1,6 @@
 # Residency Scheduler
 
-MVP for generating monthly medical residency night-shift schedules.
+Monthly trauma call scheduling with academic-year fairness and resident review.
 
 The app uses:
 
@@ -10,18 +10,11 @@ The app uses:
 - Google OR-Tools CP-SAT for schedule optimization
 - FullCalendar schedule review and local ICS export
 
-## Scheduling Scope
+## Scheduling and review
 
-- One night shift per calendar day
-- Shift time: 6:00 PM to 7:00 AM the next day
-- `required_count` residents required per night, defaulting to one
-- Each year-month has one editable schedule
-- Schedule requests support single dates and date ranges
-- Vacation, unavailable, approved absence, medical leave, and assign requests default to hard priority
-- Prefer off and prefer work requests default to soft priority
-- Vacation ranges automatically add a soft prefer-work request for the Thursday before vacation starts when that date is in the same month
-- Generic scheduling rules support weekday counts and adjacent weekday pairs such as Friday+Saturday for a resident
-- Raw workload, day-category counts, preferences, back-to-back shifts, and rolling category surplus fairness are optimized where possible
+Residents can see the active roster, set their own date requests and monthly rules, choose a spacing priority and compare workloads. Administrators configure staffing and annual shift weights, review drafts, and publish the initial schedule. See the [user guide](docs/user_guide.md).
+
+The program schedules one or more residents per call date. Google Calendar represents calls as all-day entries. The existing ICS download uses the overnight 6 PM to 7 AM window. The burden model uses shift categories independently of the export window.
 
 ## Local Setup
 
@@ -111,7 +104,7 @@ token_encryption_key = "base64-url-safe-fernet-key"
 
 For local development, use the same sections with `auth.redirect_uri = "http://localhost:8501/oauth2callback"` and `google.redirect_uri = "http://localhost:8501"`. Authenticated user details are cached in the Streamlit session, and roster authorization is checked against the current database. New browser sessions use Streamlit's OIDC cookie to identify the user, restore the encrypted Calendar token from Neon, refresh it when needed, and request Calendar authorization only when no usable refresh token remains.
 
-An active resident with a unique roster email can sign in, view schedules, and manage their own availability. The administrator account `aaronbastian31@gmail.com` manages the roster, hard assignments, rules, generation, and publishing. Deactivating a resident removes their access and preserves their history.
+An active resident with a unique roster email can sign in, view schedules, and manage their own availability. The administrator account `aaronbastian31@gmail.com` manages the roster, resolves conflicting requests, generates drafts, and connects calendars. Deactivating a resident removes their access and preserves their history.
 
 Add these Google Calendar API scopes to the OAuth consent screen:
 
@@ -120,59 +113,22 @@ https://www.googleapis.com/auth/calendar.calendarlist.readonly
 https://www.googleapis.com/auth/calendar.events
 ```
 
-## MVP Workflow
+## Scheduling priorities
 
-1. Select a year-month.
-2. Maintain resident roster. Existing resident IDs are preserved; removed rows are marked inactive.
-3. Enter availability, preferences, vacation ranges, and hard assignments using resident-name dropdowns.
-4. Enter special weekday-count, adjacent-pair, and away-rotation rules.
-5. Generate schedule with OR-Tools.
-6. Review the FullCalendar view, assignments, workload points, day-category distribution, and prefer-off violations.
-7. Manually reassign unlocked generated shifts with hard-constraint validation.
-8. Download a single call-schedule ICS file or publish directly to Google Calendar.
+1. Meet coverage, active roster, maximum shifts, required requests, rotation restrictions and imported vacation exclusions.
+2. Favor pre-vacation Thursdays. Ruiz, Park and Reddy share first priority. Within each group, prior Thursday counts and then prior workload points break ties.
+3. Minimize shortfalls against configured monthly minimums. Balance the projected academic-year count of each shift category and total calls, then minimize the absolute difference from equal weighted burden.
+4. Apply individual priorities for date requests, even spacing or grouping. PGY breaks ordinary ties, with higher PGY protected from extra calls. A final pass can exchange unrestricted dates of the same type to improve gaps.
 
-## Solver Notes
+The search keeps the best cost it found at each stage as a bound for the next stage. A time-limited feasible solution can still leave avoidable differences. July resets historical counts. Spacing also considers calls near the end of the last confirmed calendar month.
 
-Hard constraints:
+## Calendar and notification setup
 
-- Every night must be covered.
-- Hard unavailable/vacation/approved absence/medical leave request ranges are honored.
-- Hard assign requests are honored.
-- Hard assign requests cannot exceed required coverage for a date.
-- Residents cannot exceed configured `max_shifts`.
-- Hard weekday-count, adjacent-pair, and away-rotation rules are enforced.
+Follow the [deployment checklist](docs/streamlit_deployment_checklist.md) for SMTP, Google OAuth, migration, and recovery. Connect HH Vacation and the separate writable call calendar under **View and Generate Schedule → Calendar connections**. Each connection saves encrypted offline access until disconnected. The vacation connection only reads events.
 
-Soft objective weights:
+Only confirmed publications count toward historical fairness. Google Calendar export establishes a published schedule. Later changes require each affected resident to approve the exact proposal. App visits drive vacation updates, pending publication retries and cleanup. No background worker is required.
 
-- Total workload is distributed by floor/ceiling fairness first.
-- Monday-Thursday, Friday, Saturday, and Sunday counts are balanced independently after raw total shifts.
-- Category imbalance multipliers are Monday-Thursday = 1, Friday = 1.5, Saturday = 2, and Sunday = 1.5. Workload Points is informational, not an aggregate solver target.
-- Previous 3 calendar months discourage repeating surplus total shifts or surplus shifts in the same day category for the same resident.
-- Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category where feasible.
-- Equal-cost leftover assignments use fresh random tie-breaking on each generate run.
-- Soft time-off violation: 100
-- Monthly minimum shortfall: 25,000 per shift below the target
-- Prefer-work miss: 10
-- Back-to-back shift: 40
-- Soft weekday-count and adjacent-pair deviation: 60
-
-The solver validates common infeasible inputs before solving and records each run in `schedule_runs`.
-
-## Calendar Export
-
-The Generate Schedule page provides a downloadable call-schedule `.ics` file and a Google Calendar publish workflow.
-
-- ICS exports use stable assignment-based UIDs and calendar names such as `2026-08-call-schedule`.
-- Google Calendar publishing checks coverage, writes the current assignments, then removes superseded scheduler events for the selected month and calendar. Retry an interrupted publish to finish without duplicating successful writes.
-- Published Google events include private extended properties identifying the app, schedule month, period ID, and assignment ID.
-
-See `.env.example` for optional local configuration.
-
-For user-facing workflow details and rule examples, see [docs/user_guide.md](docs/user_guide.md).
-
-For Streamlit Community Cloud deployment steps, secrets, and Google OAuth settings, see [docs/streamlit_deployment_checklist.md](docs/streamlit_deployment_checklist.md).
-
-For deployment-facing legal and OAuth consent documents, see [docs/privacy_policy.md](docs/privacy_policy.md) and [docs/terms_of_service.md](docs/terms_of_service.md).
+See the [privacy policy](docs/privacy.md) and [terms of service](docs/terms.md).
 
 ## Tests
 

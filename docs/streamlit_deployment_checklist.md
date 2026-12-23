@@ -27,6 +27,14 @@ client_id = "..."
 client_secret = "..."
 redirect_uri = "https://huntingtonhealthresidencyscheduler.streamlit.app"
 token_encryption_key = "base64-url-safe-fernet-key"
+
+[smtp]
+host = "smtp.example.org"
+port = 587
+username = "scheduler@example.org"
+password = "replace-with-sender-secret"
+sender = "scheduler@example.org"
+app_url = "https://huntingtonhealthresidencyscheduler.streamlit.app"
 ```
 
 The deployed app can be public, but scheduler access is limited after Google sign-in to unique emails of active residents, plus `aaronbastian31@gmail.com`.
@@ -65,11 +73,18 @@ git ls-files .streamlit/secrets.toml secrets NeonPostgres NeonPostgres.txt data 
 
 The final command should print no real secrets or local database files.
 
-## Post-Deploy Smoke Test
+## Migration and recovery
 
-- Open `https://huntingtonhealthresidencyscheduler.streamlit.app`.
-- Confirm the logo appears before Google sign-in.
-- Sign in with Google.
-- Confirm Home, Residents, Availability and Preferences, Scheduling Rules, and Generate Schedule load.
-- Generate or open a schedule and confirm Google Calendar publishing can list writable calendars.
-- Publish a fully staffed month to a test calendar. Republish to check that there are no duplicate shifts. Change one assignment, publish again, and verify that the superseded event is removed while unrelated events remain. Wipe the test month and publish it again.
+1. Before the first launch, save a restorable database backup. For Neon, rehearse the upgrade on an isolated branch. For SQLite, use a consistent SQLite backup with the app stopped. Keep the existing token encryption key available. Use test credentials and isolated calendars for rehearsals.
+2. On the copy, initialize the schema with `python scripts/init_db.py`. Preview cleanup with `python -c "from residency_scheduler.history import cleanup; print(cleanup(preview=True))"`. The first authenticated app visit runs cleanup automatically. It keeps the current and preceding academic years, future months, open proposals, unfinished exports and unverified legacy records. Solver diagnostics expire after 30 days.
+3. Open **View and Generate Schedule** as an admin. Under **Calendar connections**, select the schedule calendar and connect it for automatic publication. Share **HH Vacation** with event-title read access, select it separately, then refresh. Review unmatched events and the last successful import before using live schedules. Calendar authorization needs an offline refresh token. Disconnecting removes saved automation credentials. Signing out clears the sign-in token.
+4. Check each existing saved month against the original call calendar with **Reconcile saved schedule**. Confirm a month as a draft only when it was never published. Review missing, conflicting or duplicate calls against the calendar. Only verified months count in annual totals. Historical drafts overwritten before this upgrade cannot be reconstructed from solver logs.
+5. To roll back, stop the app and restore the previous code and database backup together. Review any Google events and messages sent since the backup before restarting automatic delivery. Restoring the database does not reverse external actions.
+
+## Post-deploy checks
+
+- Use an isolated call calendar, a vacation calendar named **HH Vacation**, and test resident addresses. Add an all-day vacation with a surname and a rotation in parentheses. Verify the inclusive dates and the preceding Thursday in **Availability & Preferences**. Confirm that the vacation calendar has no scheduler-created events.
+- Run the scheduler, cancel once, then generate a draft. Verify the City of Hope weekend, request review, projections, and comparison. Check the draft restore controls.
+- Publish the test month. Propose a swap and approve as each affected resident. Confirm the last approval updates only the intended shifts on the original calendar. Sign out as admin before the final approval to test the saved connection.
+- Verify delivery through a STARTTLS SMTP account. Missing configuration or failed messages leave email queued. The app shows pending delivery counts to admins and retries during app use. Check recipient roster emails for duplicates. Verify that notification emails link to the signed-in app and omit private reasons.
+- For a pending export, check the original calendar connection and current eligibility. Open the app again to retry. Check for partial Google changes before any manual intervention. While Streamlit is idle, queued work waits for the next visit.

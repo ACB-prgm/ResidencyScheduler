@@ -22,11 +22,13 @@ Users may use the app only for legitimate residency scheduling work. Users are r
 
 ## Google Sign-In and Calendar Publishing
 
-The app requires Google sign-in. When granted permission, the app can list writable Google Calendars and create, update, or delete Residency Scheduler events in a selected calendar.
+The app requires Google sign-in. With administrator authorization, the app reads calendar events to import vacation dates and review past schedule publications. After setup, those calendar connections can operate during app visits while the connecting administrator is signed out.
 
-When a schedule is published, the app may delete prior app-generated events for the same schedule month and calendar, then insert the current schedule. The app identifies its own events using private event metadata. Users should still review selected calendars carefully before publishing or wiping events.
+The app publishes reviewed schedules and approved changes to the selected schedule calendar. The app may create, update, or remove its own events there and identifies those events using private metadata. The separate HH Vacation calendar supplies read-only data. After initial publication, schedule changes require approval from all affected residents before the app can publish the change.
 
 If a resident email is present, the app may add that resident as an attendee to the assigned Google Calendar event and request Google to send event notifications.
+
+The app may also send scheduling notifications by email, including when a proposed change needs a resident's approval or an approved change is published.
 
 ## User Content and Schedule Data
 

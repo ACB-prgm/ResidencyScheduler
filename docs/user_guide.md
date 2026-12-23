@@ -1,109 +1,74 @@
 # Residency Scheduler User Guide
 
-## Year-Month
+Choose a **Schedule month**. The same selection follows you between scheduling pages during your visit. Use **Residents** to see who is on the roster and who is an administrator. Administrators manage the roster and set the number of residents needed per call date on **Home** before publication.
 
-Use the Year-Month selector at the top of any page to choose the month you are editing. The selected month is global, so changing it on one page updates the active month everywhere.
+## Availability & Preferences
 
-Each year-month has one schedule. Scheduling rules, generated assignments, manual edits, and calendar publishing settings belong to the selected month. Availability and preferences are global date ranges that appear on any selected month they overlap.
+Residents can manage their own requests. Administrators can help resolve conflicts and must explain changes they make to another resident’s required requests. The affected resident receives a notification.
 
-## Residents
+### Dates & weekdays
 
-The administrator manages the roster, rules, schedules, and publishing. Residents can view schedules and manage their own availability.
+Choose **On call** or **Off call** for a single date, an inclusive date range, or a recurring weekday. Dates refer to the date the shift starts. For example, August 14 through August 16 covers three call dates. A range can extend across months.
 
-Residents are the people eligible for call scheduling.
+**Required** requests are enforced. **Preferred** requests can be missed to meet higher priorities. A label or note is optional and has no effect on scheduling. For manually entered vacation, select **Request Thursday before vacation** if you want the scheduler to consider that shift.
 
-- `PGY level` is stored from 1 through 5.
-- Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category when possible.
-- Colors are used in the schedule calendar and must be unique.
-- Inactive residents cannot sign in and are excluded from generation. Their records stay available to the administrator.
-- The monthly minimum adds a penalty when a resident falls short. The maximum is a hard limit.
+### Monthly rules
 
-## Availability and Preferences
+Use **City of Hope rotation** for a month with this rotation. One request sets exactly one eligible Friday and the following Saturday within that month, with all other call dates off. If no pair can meet all requirements, resolve the conflict before running the scheduler again.
 
-Availability and Preferences can be dated entries or recurring weekly preferences. Dated entries can cover one date or a date range, and ranges can cross month boundaries. Cross-month entries appear on every selected month they overlap.
+Use the other monthly rules when you need time away for the whole month, a specific number of calls on one weekday, or a specific number of paired weekdays. Choose whether the rule is required or preferred.
 
-- `vacation`, `unavailable`, `approved_absence`, and `medical_leave` default to hard.
-- `assign` defaults to hard and forces the resident onto the selected date.
-- `prefer_off` and `prefer_work` default to soft.
-- Recurring `prefer_off` and `prefer_work` entries apply weekly on one weekday, either indefinitely or through an end date, and are always soft.
-- Hard availability and preferences must be honored by the solver.
-- Soft availability and preferences affect the solver objective but can be violated if needed.
-- A dated preference overrides a recurring preference for the same resident and date. Duplicate preferences are evaluated once.
-- `Description` is optional context shown with the saved entry.
+### Personal scheduling priority
 
-Vacation ranges automatically add a soft `prefer_work` preference for the Thursday before vacation starts when that Thursday is inside the selected month.
+| Choice | What the scheduler favors after required rules, vacation Thursdays, and annual fairness |
+| --- | --- |
+| Spread my shifts out | Even gaps between call dates |
+| Honor my requested dates | Preferred dates, even if some shifts are closer together |
+| Group my shifts together | Longer stretches away from call |
+| No preference | Preferred dates first, then even spacing |
 
-## Scheduling Rules
+### HH Vacation calendar
 
-Scheduling Rules are month-specific constraints. New scheduling rules default to hard priority. Change a rule to soft only when it is acceptable for the solver to miss the target.
+The app reads the connected HH Vacation calendar when an authorized user opens it and refreshes before generation or publication. The import matches surnames in event titles and ignores rotation details in parentheses. Admins can match ambiguous or unfamiliar events under **View and Generate Schedule → Calendar connections**. The last complete import remains visible while a match needs review.
 
-### Weekday Count
+Imported vacation dates are required time off. Each continuous vacation generates a request for the preceding Thursday, even if that Thursday falls in the previous month. The solver prioritizes the request when staffing and mandatory constraints allow. If requests compete, Ruiz, Park, and Reddy have the same first priority. Within either priority group, fewer Thursdays in the academic year comes first, followed by overall call fairness. Review automatic requests separately from manual entries and check the schedule for missed vacation Thursday requests.
 
-Use Weekday Count when a resident must work an exact number of a selected weekday.
+## View and Generate Schedule
 
-Example: `Resident A` must work exactly `2` Fridays.
+1. Review the calendar and existing schedule status.
+2. Select **Run Scheduler** and confirm the month. Generation produces a draft for review.
+3. Review coverage, conflicts, suggested corrections, unmet preferences, and projected workload. Apply a reassignment or swap to the draft as needed.
+4. Publish the reviewed draft to the schedule calendar when coverage is correct. Publishing to Google Calendar establishes the confirmed schedule. An ICS download is a snapshot and does not publish the schedule.
 
-### Weekday Pair Count
+A failed generation leaves the existing schedule available. Administrators can preview and restore recent drafts in **Schedule history**. Restoring shifts for an already published month goes through the approval workflow.
 
-Use Weekday Pair Count when a resident must work adjacent weekday pairs.
+### Workload and fairness
 
-Example: `Resident A` must work exactly `1` Friday+Saturday pair. The solver counts only adjacent Friday and Saturday dates in the selected month.
+The academic year starts on July 1. The workload view counts confirmed months before the selected month and shows the proposed assignments separately. The projection adds them once. Residents with zero assignments are included, and each resident’s expected share is equal within each shift type. Vacation and rotations limit when a resident can be assigned while their expected annual share stays the same.
 
-For a hard Friday+Saturday pair rule, the resident must work the complete pair and cannot receive extra unpaired Fridays or Saturdays from that rule.
+| Shift type | Default workload points |
+| --- | ---: |
+| Monday–Wednesday | 1 |
+| Thursday | 0.50 |
+| Friday | 2 |
+| Saturday | 2 |
+| Sunday | 0.75 |
+| Holiday | 2.50 |
 
-### Away Rotation
+An administrator can set weights for the academic year and designate holidays. A holiday counts only in the holiday category. Compare the counts, points, and deviations from the expected share together. Equal shift counts can carry different burdens. For example, switching a Thursday and a Saturday changes each resident’s burden by 1.50 points with the default weights.
 
-Use Away Rotation when a resident is away for the month and should not receive ordinary call assignments.
+Use **Compare Monthly Workloads** near the workload summary to look for similar published months for other residents in the same academic year. The comparison includes points, total shifts, shift types, holidays, and the most calls in a seven-day period. It adds the absolute differences in points, total calls and peak-week calls, plus half the difference for each shift type. A score of four or less counts as a close match. A comparison describes workload and does not establish that a particular schedule was fair.
 
-- Hard Away Rotation blocks all ordinary assignments for that resident.
-- Hard `assign`, hard Weekday Count, and hard Weekday Pair Count rules can explicitly allow required dates.
-- Soft Away Rotation strongly discourages assignments but does not make them impossible.
+### Changes after publishing
 
-Example: if a resident is away but must cover one Friday+Saturday pair, add both:
+Residents can propose coverage or swaps involving their own shifts. Administrators can propose changes on behalf of anyone. Review the dates and workload impact before approving or declining. Every resident giving up or taking call must approve the same proposal.
 
-- Away Rotation, hard
-- Weekday Pair Count, Friday + Saturday, exactly 1, hard
+After the final approval, the app verifies the change and sends it to the original schedule calendar. The last confirmed assignments stay visible until Google Calendar confirms the update. If publication is pending after approval, the app retries on the next visit. A changed assignment or availability can make an approval outdated. Return to the request to review its status and submit a fresh proposal if needed.
 
-That resident will only work the required Friday+Saturday pair, and the rest of the month will be spread across the other eligible residents.
+Check in-app notifications for approval requests and other updates. When email delivery is configured, notifications that need action or announce a schedule change also arrive by email.
 
-## Workload Fairness
+### Schedule history
 
-The solver balances raw total shifts first. Within that constraint, it independently balances each resident's Monday-through-Thursday, Friday, Saturday, and Sunday counts. The prior three months are included category by category, so a resident who recently received a surplus Saturday, for example, is less likely to receive the next surplus Saturday.
+Schedule history keeps three recent generated drafts per month, published versions and approved changes from the current and preceding academic years, and 30 days of solver diagnostics. Future schedules and pending work are protected. Cleanup removes app history only.
 
-The category values are configurable: Monday through Thursday are 1, Friday and Sunday are 1.5, and Saturday is 2. These values scale the cost of an imbalance in that specific category, making Saturday imbalance the most important to avoid. Workload Points remains an informational summary of the final schedule; the solver does not optimize a resident's aggregate point total.
-
-## Generate Schedule
-
-Generate Schedule runs the solver for the selected month. The solver max time is an upper limit; the solver may finish sooner. Running the solver again replaces the current local assignments, including manual edits. The objective score is a weighted penalty score: lower is better when comparing repeated runs with the same month and unchanged inputs, but scores should not be compared across different months or inputs.
-
-The page shows:
-
-- Solver controls and recent run status
-- A read-only, color-coded calendar using the call shift's start date
-- Workload summary
-	- Month shows only the selected month, L3M shows the selected month plus the prior two months, and Academic YTD counts from July 1 through the end of the selected month. For example, February 2027 includes July 2026 through February 2027. Only saved assignments contribute.
-	- Weekday means Monday through Thursday. Friday, Saturday, and Sunday are displayed separately.
-	- Monday-Thursday, Friday, Saturday, and Sunday counts are balanced independently after raw total shifts. Category-specific surplus from the prior three months also affects the schedule.
-	- Workload Points use Monday-Thursday = 1, Friday = 1.5, Saturday = 2, and Sunday = 1.5. This column summarizes the final mix; it is not a separate aggregate solver target.
-- Soft time-off violations
-- Manual reassign and swap tools for unlocked assignments
-- ICS export
-- Google Calendar publishing
-
-Edit Assignment defaults to Swap; choose Reassign to change only one shift. Before saving, the form reports whether the proposed edit would assign someone on a prefer-off date or remove someone from a prefer-work date. Soft preference impacts remain allowed with a warning. The app checks hard availability, required assignments, and hard scheduling rules before saving. The optional hard assign setting creates dated hard assign requests that remain in effect on future solver runs.
-
-### Wiping a Local Schedule
-
-**Wipe current schedule** permanently deletes only the selected month's local assignments, including manual edits. It does not delete residents, availability/preferences, recurring preferences, scheduling rules, hard assign requests, or solver run history. It also does not delete Google Calendar events. If the schedule was published, use **Wipe Scheduler Events** in the Google Calendar section before wiping the local schedule.
-
-## Calendar Export and Publishing
-
-ICS export downloads a single calendar file named for the selected year-month call schedule.
-
-Google Calendar publishing writes the current month to a selected writable Google Calendar. Publishing checks that each night has the required residents, writes the current assignments, then removes superseded events. If an operation fails partway through, retry it to continue from the events already written. The app identifies its own events using private Google Calendar metadata, so it does not wipe unrelated calendar events.
-
-The selected Google Calendar is remembered as your default for future months. Google events are all-day events on the shift start date. Residents with saved email addresses are added as attendees. Google sends invitation and update emails only to attendees outside Google Calendar. Use **Refresh Google Calendar status** to recheck the selected calendar. Use **Wipe Scheduler Events** when you need to remove app-generated events for the selected year-month without changing the local schedule or publishing a replacement.
-
-ICS export is a one-time download, not a live sync. Its events use the 6:00 PM start and 7:00 AM next-day end times.
-
-Developer details retains the latest solver result and warnings for troubleshooting, including after a local schedule wipe.
+Older assignments require an admin to verify them against existing Google Calendar events. Missing or conflicting months are marked for review and excluded from historical workload calculations until confirmed. Check the history status before drawing conclusions from incomplete totals.
