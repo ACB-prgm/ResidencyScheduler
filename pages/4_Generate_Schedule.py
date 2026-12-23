@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import streamlit as st
-from residency_scheduler import history, repository as repo, review
+from residency_scheduler import change_ui, history, repository as repo, review
 from streamlit_calendar import calendar
 
 from residency_scheduler.auth import active_resident_id, is_administrator, require_page_auth
@@ -208,6 +208,8 @@ if not assignments.empty:
 		key=f"assignment_calendar_{period_id}",
 	)
 
+	if published:
+		change_ui.published_changes(period_id, published, public, draft if show_draft else None, auth_session)
 	review.dashboard(period_id, assignments, month_label, can_manage_schedule)
 	expanded_requests = repo.get_expanded_schedule_requests(period_id)
 	assigned = history.pairs(assignments)
@@ -405,7 +407,10 @@ if can_manage_schedule:
 		calendars = [item for item in calendars if item["accessRole"] in {"writer", "owner"}
 			and item["summary"].strip().casefold() != "hh vacation"]
 		if published:
-			st.caption("Published changes use the original schedule calendar after approval.")
+			if published["calendar_id"] != repo.get_app_state("schedule_calendar") or not repo.get_app_state("schedule_credential"):
+				st.warning("Reconnect the original published calendar for automatic updates.")
+			else:
+				st.caption("Published changes use the original schedule calendar after approval.")
 		elif not calendars:
 			st.info("No writable Google calendars were found for this account.")
 		else:
@@ -414,7 +419,7 @@ if can_manage_schedule:
 				for item in calendars
 			}
 			user_default_calendar_id = str(get_user_default_google_calendar_id(auth_session.get("google_sub")) or "")
-			selected_calendar_id = user_default_calendar_id or str(period.get("google_calendar_id") or "")
+			selected_calendar_id = repo.get_app_state("schedule_calendar") or user_default_calendar_id or str(period.get("google_calendar_id") or "")
 			selected_index = 0
 			for index, calendar_id in enumerate(calendar_options.values()):
 				if calendar_id == selected_calendar_id:
@@ -453,10 +458,13 @@ if can_manage_schedule:
 						st.rerun()
 					except Exception as exc:
 						st.error(str(exc))
+			connected = calendar_id == repo.get_app_state("schedule_calendar") and bool(repo.get_app_state("schedule_credential"))
+			if not connected and not unverified:
+				st.info("Connect this schedule calendar under Calendar connections to enable automatic publication after approvals.")
 			if st.button(
 				"Publish to Google Calendar",
 				type="primary",
-				disabled=bool(unverified) or not can_publish or not confirm_replace or assignments.empty,
+				disabled=not connected or bool(unverified) or not can_publish or not confirm_replace or assignments.empty,
 			):
 				try:
 					set_user_default_google_calendar_id(auth_session.get("google_sub"), calendar_id)

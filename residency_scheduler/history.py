@@ -84,7 +84,7 @@ def restore(period_id, version_id):
 			(version_id, period_id)).fetchone()
 		if not row:
 			raise ValueError("That draft has expired. Refresh the page.")
-		repo.save_assignments(period_id, json.loads(row["payload"]))
+		repo.save_assignments(period_id, json.loads(row["payload"]), archive=False)
 
 
 @scheduling_transaction()
@@ -104,4 +104,10 @@ def cleanup(today=None, *, preview=False):
 				counts[table] = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}", (value,)).fetchone()[0]
 			else:
 				counts[table] = conn.execute(f"DELETE FROM {table} WHERE {where}", (value,)).rowcount
+		where = "email_status='sent' AND created_at < ?"
+		boundary = date(academic_year(today)-1, 7, 1).isoformat()
+		if preview:
+			counts["notifications"] = conn.execute(f"SELECT COUNT(*) FROM notifications WHERE {where}", (boundary,)).fetchone()[0]
+		else:
+			counts["notifications"] = conn.execute(f"DELETE FROM notifications WHERE {where}", (boundary,)).rowcount
 		return counts

@@ -139,6 +139,11 @@ def publish_period_to_calendar(
 				raise RuntimeError("The local schedule changed during publishing. Publish the latest schedule to finish Calendar cleanup.")
 			deleted = _delete_events(service, calendar_id, obsolete)
 			history.confirm(period_id, calendar_id, assignments)
+			if not previous:
+				with get_connection() as conn:
+					conn.executemany("INSERT INTO notifications(resident_id, message) VALUES (?, ?)",
+						[(int(rid), f"Call schedule published · {period['year']}-{period['month']:02d}")
+							for rid in assignments.resident_id.unique()])
 		return PublishResult(deleted_count=deleted, inserted_count=added, calendar_id=calendar_id)
 
 
@@ -348,3 +353,36 @@ def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=
 		if history.latest(period_id):
 			raise ValueError("This month already has a confirmed publication.")
 		history.confirm(period_id, calendar_id, frame)
+
+
+def apply_approved_events(service, calendar_id, period, change_id, before, after):
+	"""Require the confirmed remote baseline, allowing this exact change's partial writes."""
+	if calendar_id == get_app_state("vacation_calendar") or calendar_id != get_app_state("schedule_calendar"):
+		raise ValueError("Reconnect the original published schedule calendar.")
+	existing = _list_existing_period_events(service, calendar_id, period)
+	added = history.pairs(after) - history.pairs(before)
+	removed = history.pairs(before) - history.pairs(after)
+	desired = {}
+	for row in after.itertuples():
+		if (row.work_date, row.resident_id) in added:
+			key = f"{calendar_id}:{period['id']}:{change_id}:{row.work_date}:{row.resident_id}"
+			desired["rs" + sha256(key.encode()).hexdigest()] = build_assignment_event(period, row)
+	original = {(row.work_date, row.resident_name): row.resident_id for row in before.itertuples()}
+	obsolete = []
+	seen = set()
+	for event_id, event in existing.items():
+		if event_id in desired:
+			if not _matches_event(event, desired[event_id]):
+				raise ValueError("The replacement event changed.")
+			continue
+		key = event.get("start", {}).get("date"), event.get("summary")
+		if key not in original or key in seen:
+			raise ValueError("Calendar changed since publication.")
+		seen.add(key)
+		if (key[0], original[key]) in removed:
+			obsolete.append(event_id)
+	for key in original.keys() - seen:
+		if (key[0], original[key]) not in removed or not desired.keys() <= existing.keys():
+			raise ValueError("Published calendar events are missing.")
+	_write_assignment_events(service, calendar_id, desired, existing)
+	_delete_events(service, calendar_id, obsolete)
