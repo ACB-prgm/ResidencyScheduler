@@ -103,7 +103,7 @@ can_manage_schedule = is_administrator(auth_session)
 
 @st.dialog("Run Scheduler?")
 def confirm_run(period_id, month_label, max_time):
-	st.write(f"Generate a new draft for **{month_label}**? A successful run replaces the working draft, including manual edits. Published changes require resident approval.")
+	st.write(f"Generate a new draft for **{month_label}**? A successful run replaces the working draft, including manual edits. Published changes require all affected residents' approval or an admin override.")
 	if st.button("Cancel"):
 		st.rerun()
 	if st.button("Generate draft", type="primary"):
@@ -375,7 +375,7 @@ else:
 render_user_guide("View and Generate Schedule", """
 **Run Scheduler** creates a working draft. Review workload and proposed corrections before publishing.
 **Wipe current schedule** clears the working month before first publication. Recent drafts can be restored.
-After publication, every affected resident must approve a change. **ICS export** downloads a one-time copy.
+After publication, every affected resident must approve a change unless an admin authorizes an override. **ICS export** downloads a one-time copy.
 """)
 if can_manage_schedule:
 	st.markdown("### Google Calendar publishing")

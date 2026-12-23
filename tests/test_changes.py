@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+import json
 from threading import Barrier
 
 import pandas as pd
@@ -7,7 +8,7 @@ import pytest
 
 from residency_scheduler import changes, history, repository as repo
 from residency_scheduler.calendar import google
-from residency_scheduler.db import init_db
+from residency_scheduler.db import get_connection, init_db
 from test_google_calendar import FakeCalendarService, auth_session
 
 
@@ -90,6 +91,71 @@ def test_declined_reassignment_leaves_original_schedule_in_place(schedule):
 	assert service.actions == []
 
 
+@pytest.mark.parametrize("declined", [False, True])
+def test_admin_override_preserves_votes_and_notifies_residents(schedule, declined):
+	pid, version, original, service = schedule
+	proposed = swap_first_two(original)
+	change_id = changes.propose(pid, version, proposed, ADA)
+	changes.respond(change_id, ADA, True, service=service)
+	if declined:
+		changes.respond(change_id, BEN, False, service=service)
+	prior = changes.get(change_id)
+	with pytest.raises(PermissionError):
+		changes.override(change_id, ADA, "Coverage needed", service=service)
+	with pytest.raises(ValueError, match="reason"):
+		changes.override(change_id, auth_session(), "  ", service=service)
+	assert service.actions == []
+
+	changes.override(change_id, auth_session(), "Coverage needed", service=service)
+
+	updated = changes.get(change_id)
+	assert updated["status"] == "published"
+	assert updated["approvals"] == prior["approvals"]
+	audit = json.loads(updated["admin_override"])
+	assert audit["actor"] == auth_session()["email"]
+	assert audit["reason"] == "Coverage needed"
+	assert audit["prior_status"] == ("declined" if declined else "waiting")
+	assert audit["authorized_at"]
+	assert history.pairs(history.materialize(pid, history.latest(pid)["payload"])) == history.pairs(proposed)
+	notices = repo.read_sql("SELECT resident_id FROM notifications WHERE message LIKE 'Admin override published%'")
+	assert set(map(str, notices.resident_id)) == set(json.loads(updated["approvals"]))
+	with pytest.raises(ValueError, match="no longer"):
+		changes.override(change_id, auth_session(), "Coverage needed", service=service)
+
+
+def test_override_cannot_bypass_eligibility_or_use_an_old_version(schedule):
+	pid, version, original, service = schedule
+	proposed = swap_first_two(original)
+	ineligible = changes.propose(pid, version, proposed, ADA)
+	conflict = proposed.iloc[0]
+	repo.create_schedule_request(int(conflict.resident_id), conflict.work_date, conflict.work_date, "unavailable", "hard")
+	changes.override(ineligible, auth_session(), "Coverage needed", service=service)
+	assert changes.get(ineligible)["status"] == "stale"
+	assert history.latest(pid)["id"] == version
+	assert service.actions == []
+
+	another = swap_first_two(original.iloc[2:])
+	after = original.copy()
+	after.loc[another.index, "resident_id"] = another["resident_id"]
+	obsolete = changes.propose(pid, version, after, ADA)
+	changes.respond(obsolete, ADA, False)
+	accepted = changes.propose(pid, version, after, ADA)
+	changes.override(accepted, auth_session(), "Coverage needed", service=service)
+	with pytest.raises(ValueError, match="published schedule changed"):
+		changes.override(obsolete, auth_session(), "Coverage needed", service=service)
+
+
+def test_override_column_added_to_existing_proposals(schedule):
+	pid, version, original, _ = schedule
+	change_id = changes.propose(pid, version, swap_first_two(original), ADA)
+	before = changes.get(change_id)
+	with get_connection() as conn:
+		conn.execute("ALTER TABLE schedule_changes DROP COLUMN admin_override")
+	init_db()
+	init_db()
+	assert changes.get(change_id) == before
+
+
 def test_new_hard_exclusion_blocks_an_approved_swap(schedule):
 	period_id, version_id, original, service = schedule
 	proposed = swap_first_two(original)
@@ -107,7 +173,8 @@ def test_new_hard_exclusion_blocks_an_approved_swap(schedule):
 	assert service.actions == []
 
 
-def test_partial_calendar_update_retries_without_duplicate_events(schedule):
+@pytest.mark.parametrize("use_override", [False, True])
+def test_partial_calendar_update_retries_without_duplicate_events(schedule, use_override):
 	period_id, version_id, original, service = schedule
 	proposed = swap_first_two(original)
 	change_id = changes.propose(period_id, version_id, proposed, ADA)
@@ -116,7 +183,10 @@ def test_partial_calendar_update_retries_without_duplicate_events(schedule):
 	first_day = proposed.iloc[0]["work_date"]
 	service.fail_delete_id = next(event_id for event_id, event in service.live.items() if event["start"]["date"] == first_day)
 
-	changes.respond(change_id, BEN, True, service=service)
+	if use_override:
+		changes.override(change_id, auth_session(), "Coverage needed", service=service)
+	else:
+		changes.respond(change_id, BEN, True, service=service)
 
 	assert changes.get(change_id)["status"] == "approved"
 	assert history.latest(period_id)["id"] == version_id
@@ -203,12 +273,34 @@ def test_resident_can_propose_and_approve_through_schedule_page(schedule, monkey
 	next(b for b in app.button if b.label == "Request resident approval").click().run(timeout=10)
 	assert not app.exception
 	next(b for b in app.button if b.label == "Approve").click().run(timeout=10)
+	assert "Admin override" not in [item.label for item in app.expander]
 	assert history.latest(pid)["id"] == version
 	app = page(BEN)
 	next(b for b in app.button if b.label == "Approve").click().run(timeout=10)
 	assert not app.exception
 	assert history.latest(pid)["id"] != version
 	assert len(service.live) == 31
+
+
+def test_admin_can_override_from_schedule_page(schedule, monkeypatch):
+	from streamlit.testing.v1 import AppTest
+	from residency_scheduler.auth import AUTH_SESSION_KEY
+	from test_streamlit_pages import authenticated_session
+
+	pid, version, original, service = schedule
+	change_id = changes.propose(pid, version, swap_first_two(original), ADA)
+	monkeypatch.setattr(changes.vacations, "service_for", lambda role, calendar_id: service)
+	monkeypatch.setattr(google, "list_calendars", lambda session: [])
+	app = AppTest.from_file("pages/4_Generate_Schedule.py")
+	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
+	app.query_params["month"] = original.iloc[0].work_date[:7]
+	app.run(timeout=10)
+	assert not app.exception
+	next(area for area in app.text_area if area.label == "Reason for override").set_value("Coverage needed")
+	next(button for button in app.button if button.label == "Authorize and publish").click().run(timeout=10)
+	assert not app.exception
+	assert changes.get(change_id)["status"] == "published"
+	assert history.latest(pid)["id"] != version
 
 
 def test_retry_refuses_calendar_drift_and_unrelated_edits(schedule):

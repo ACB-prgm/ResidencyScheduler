@@ -61,9 +61,11 @@ Use **Compare Monthly Workloads** near the workload summary to look for similar 
 
 ### Changes after publishing
 
-Residents can propose coverage or swaps involving their own shifts. Administrators can propose changes on behalf of anyone. Review the dates and workload impact before approving or declining. Every resident giving up or taking call must approve the same proposal.
+Residents can propose coverage or swaps involving their own shifts. Administrators can propose changes on behalf of anyone. Review the dates and workload impact before approving or declining. For resident approval, everyone giving up or taking call must approve the same proposal.
 
-After the final approval, the app verifies the change and sends it to the original schedule calendar. The last confirmed assignments stay visible until Google Calendar confirms the update. If publication is pending after approval, the app retries on the next visit. A changed assignment or availability can make an approval outdated. Return to the request to review its status and submit a fresh proposal if needed.
+An administrator can use **Admin override** on a pending or declined proposal for the current published schedule. The administrator must enter a reason. The app records the override and notifies affected residents.
+
+After the final approval or an admin override, the app verifies the change and sends it to the original schedule calendar. The last confirmed assignments stay visible until Google Calendar confirms the update. If publication is pending, the app retries on the next visit. A changed assignment or availability can make an approval outdated. Return to the request to review its status and submit a fresh proposal if needed.
 
 Check in-app notifications for approval requests and other updates. When email delivery is configured, notifications that need action or announce a schedule change also arrive by email.
 

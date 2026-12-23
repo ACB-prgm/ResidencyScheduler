@@ -126,7 +126,7 @@ The search keeps the best cost it found at each stage as a bound for the next st
 
 Follow the [deployment checklist](docs/streamlit_deployment_checklist.md) for SMTP, Google OAuth, migration, and recovery. Connect HH Vacation and the separate writable call calendar under **View and Generate Schedule → Calendar connections**. Each connection saves encrypted offline access until disconnected. The vacation connection only reads events.
 
-Only confirmed publications count toward historical fairness. Google Calendar export establishes a published schedule. Later changes require each affected resident to approve the exact proposal. App visits drive vacation updates, pending publication retries and cleanup. No background worker is required.
+Only confirmed publications count toward historical fairness. Google Calendar export establishes a published schedule. Later changes require approval from every affected resident or a recorded administrator override. App visits drive vacation updates, pending publication retries and cleanup. No background worker is required.
 
 See the [privacy policy](docs/privacy.md) and [terms of service](docs/terms.md).
 

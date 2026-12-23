@@ -7,7 +7,7 @@ import streamlit as st
 
 from residency_scheduler import auth, changes, history, repository as repo, review
 from residency_scheduler.cache import clear_month_data_cache
-from residency_scheduler.ui import flash_success
+from residency_scheduler.ui import flash_success, flash_warning
 
 
 def _preview(period_id, before, after):
@@ -28,7 +28,7 @@ def _submit(period_id, published, before, candidate, session):
 	_preview(period_id, before, candidate)
 	signature = sha256(history.encode(candidate).encode()).hexdigest()
 	if st.button("Request resident approval", type="primary", key=f"propose_{published['id']}_{signature}",
-			help="Every resident gaining or giving up call must approve, including the proposer."):
+			help="Ask every resident gaining or giving up call to review the proposal. An admin can override approval."):
 		try:
 			changes.propose(period_id, published["id"], candidate, session)
 		except (ValueError, PermissionError) as exc:
@@ -38,13 +38,35 @@ def _submit(period_id, published, before, candidate, session):
 			st.rerun()
 
 
+def _admin_override(change_id, session):
+	with st.expander("Admin override"):
+		with st.form(f"override_{change_id}"):
+			st.caption("This authorizes publication without all resident approvals. The app records your reason and notifies affected residents.")
+			reason = st.text_area("Reason for override")
+			if st.form_submit_button("Authorize and publish"):
+				try:
+					changes.override(change_id, session, reason)
+				except (ValueError, PermissionError) as exc:
+					st.error(str(exc))
+				else:
+					status = changes.get(change_id)["status"]
+					if status == "published":
+						flash_success("Admin override published to Google Calendar.")
+					elif status == "stale":
+						flash_warning("The proposal no longer meets the current schedule or eligibility rules.")
+					clear_month_data_cache()
+					st.rerun()
+
+
 def published_changes(period_id, published, public, working, session):
 	admin = auth.is_administrator(session)
 	owner = auth.active_resident_id(session)
 	st.subheader("Published schedule changes")
-	st.caption("Every affected resident must approve. The last approval triggers publication to the original Google Calendar.")
-	pending = repo.read_sql("SELECT * FROM schedule_changes WHERE period_id=? AND status IN ('approved','waiting') ORDER BY id",
-		(period_id,))
+	st.caption("All affected residents can approve, or an admin can authorize an override. The change publishes to the original Google Calendar.")
+	pending = repo.read_sql("""SELECT * FROM schedule_changes WHERE period_id=? AND
+		(status IN ('approved','waiting') OR (?=1 AND status='declined' AND base_id=?)) ORDER BY id""",
+		(period_id, int(admin), published["id"]))
+	has_approved = pending.status.eq("approved").any()
 	for row in pending.itertuples():
 		approvals = json.loads(row.approvals)
 		if not admin and str(owner) not in approvals:
@@ -52,13 +74,15 @@ def published_changes(period_id, published, public, working, session):
 		with st.container(border=True):
 			st.markdown(f"**Request #{row.id}** · {sum(approvals.values())} of {len(approvals)} approved")
 			if row.status == "approved":
-				st.warning("Approved · publication pending")
+				st.warning("Admin override · publication pending" if row.admin_override else "Approved · publication pending")
 				if row.error:
 					st.caption(row.error)
 				if admin and st.button("Retry approved changes", key=f"retry_{row.id}"):
 					changes.retry()
 					clear_month_data_cache()
 					st.rerun()
+			elif row.status == "declined":
+				st.caption("Declined by a resident")
 			_preview(period_id, public, history.materialize(period_id, row.payload))
 			if row.status == "waiting" and approvals.get(str(owner)) is False:
 				with st.container(horizontal=True):
@@ -72,7 +96,9 @@ def published_changes(period_id, published, public, working, session):
 					else:
 						clear_month_data_cache()
 						st.rerun()
-	if pending.status.eq("approved").any():
+			if admin and not has_approved and row.base_id == published["id"] and row.status in {"waiting", "declined"}:
+				_admin_override(row.id, session)
+	if has_approved:
 		return
 	if working is not None:
 		with st.expander("Propose this working draft", expanded=True):

@@ -1,7 +1,8 @@
-"""Exact, version-bound approvals for changes to published calls."""
+"""Version-bound authorization for changes to published calls."""
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 
 from residency_scheduler import auth, history, repository as repo
 from residency_scheduler.calendar import google, vacations
@@ -88,6 +89,29 @@ def respond(change_id, session, approve, *, service=None):
 		_publish(change_id, service)
 
 
+def override(change_id, session, reason, *, service=None):
+	if not auth.is_administrator(session):
+		raise PermissionError("Only an administrator can override resident approval.")
+	reason = reason.strip()
+	if not reason:
+		raise ValueError("Enter a reason for overriding resident approval.")
+	with scheduling_transaction() as conn:
+		change = get(change_id)
+		if change["status"] not in {"waiting", "declined"}:
+			raise ValueError("This request can no longer be overridden.")
+		base = history.latest(change["period_id"])
+		if not base or base["id"] != change["base_id"] or base["calendar_id"] != change["calendar_id"]:
+			raise ValueError("The published schedule changed. Review the latest version.")
+		if conn.execute("SELECT id FROM schedule_changes WHERE period_id=? AND status='approved'",
+				(change["period_id"],)).fetchone():
+			raise ValueError("Another approved change is awaiting publication. Review again once it finishes.")
+		audit = json.dumps(dict(actor=session["email"], reason=reason, prior_status=change["status"],
+			authorized_at=datetime.now(timezone.utc).isoformat()))
+		conn.execute("UPDATE schedule_changes SET status='approved', admin_override=? WHERE id=?", (audit, change_id))
+		_notify(change, "An administrator overrode resident approval. Calendar update pending")
+	_publish(change_id, service)
+
+
 def _publish(change_id, service):
 	change = get(change_id)
 	pid, calendar_id = change["period_id"], change["calendar_id"]
@@ -99,13 +123,14 @@ def _publish(change_id, service):
 			if change["status"] != "approved":
 				return
 			base = history.latest(pid)
-			if base["id"] != change["base_id"] or base["calendar_id"] != calendar_id:
+			if not base or base["id"] != change["base_id"] or base["calendar_id"] != calendar_id:
 				_finish(change, "stale", "Schedule changed. A new proposal is needed")
 				return
 			before = history.materialize(pid, base["payload"])
 			after = history.materialize(pid, change["payload"])
 			affected = {str(rid) for _, rid in history.pairs(before) ^ history.pairs(after)}
-			if json.loads(change["approvals"]) != {rid: True for rid in affected}:
+			approvals = json.loads(change["approvals"])
+			if approvals.keys() != affected or (not change["admin_override"] and approvals != dict.fromkeys(affected, True)):
 				raise ValueError("Missing approval.")
 			try:
 				repo.validate_assignments(pid, after)
@@ -116,7 +141,9 @@ def _publish(change_id, service):
 			history.confirm(pid, calendar_id, after)
 			if history.pairs(repo.get_assignments(pid)) == history.pairs(before):
 				repo.save_assignments(pid, after.to_dict("records"), archive=False)
-			_finish(change, "published", "Approved call change published to Google Calendar")
+			message = ("Admin override published to Google Calendar" if change["admin_override"]
+				else "Approved call change published to Google Calendar")
+			_finish(change, "published", message)
 			for other in conn.execute("SELECT * FROM schedule_changes WHERE period_id=? AND status='waiting'", (pid,)).fetchall():
 				_finish(other, "stale", "Schedule changed. Review the new calendar before proposing another change")
 	except Exception:

@@ -16,7 +16,7 @@ from residency_scheduler import repository
 T = TypeVar("T")
 CACHE_KEY_VERSION = "v8"
 CACHE_TTL_SECONDS = 60
-SCHEMA_INIT_VERSION = "schedule-versions-v3"
+SCHEMA_INIT_VERSION = "schedule-versions-v4"
 
 
 def ensure_database_initialized() -> bool:

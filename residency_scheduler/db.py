@@ -234,6 +234,8 @@ def init_db() -> None:
 				_prepare_schema(conn)
 				legacy = not _table_exists(conn, "schedule_versions")
 				conn.run_script(_schema_sql(conn.dialect))
+				if "admin_override" not in _table_columns(conn, "schedule_changes"):
+					conn.execute("ALTER TABLE schedule_changes ADD COLUMN admin_override TEXT")
 				for table in ("schedule_rules", "schedule_requests", "recurring_preferences"):
 					if "label" not in _table_columns(conn, table):
 						conn.execute(f"ALTER TABLE {table} ADD COLUMN label TEXT NOT NULL DEFAULT ''")
@@ -467,6 +469,7 @@ def _schema_sql(dialect: str) -> str:
 		approvals TEXT NOT NULL,
 		status TEXT NOT NULL,
 		actor TEXT NOT NULL,
+		admin_override TEXT,
 		error TEXT,
 		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 	);
