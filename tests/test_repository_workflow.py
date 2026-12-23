@@ -120,7 +120,7 @@ def test_empty_request_editor_has_no_placeholder_rows(isolated_db):
 		"request_type",
 		"priority",
 		"reason",
-		"resident_active",
+		"resident_active", "label", "request_thursday",
 	]
 
 
@@ -1008,8 +1008,7 @@ def test_resident_availability_mutations_require_ownership(isolated_db):
 		update_recurring_preference(preference_id, 1, "prefer_work", 0, "2026-09-01", owner_id=1)
 	with pytest.raises(ValueError):
 		delete_recurring_preference(preference_id, owner_id=1)
-	with pytest.raises(ValueError, match="Only the administrator"):
-		create_schedule_request(1, "2026-09-01", "2026-09-01", "assign", "hard", owner_id=1)
+	create_schedule_request(1, "2026-09-01", "2026-09-01", "assign", "hard", owner_id=1)
 
 	delete_schedule_request(request_id, owner_id=2)
 	delete_recurring_preference(preference_id, owner_id=2)
@@ -1062,3 +1061,21 @@ def test_swap_validates_away_rotation_and_rejects_same_night(isolated_db):
 	with pytest.raises(ValueError, match="hard away rotation"):
 		swap_assignment_residents(first, third)
 	assert get_assignments(period_id)["resident_id"].tolist() == [1, 2, 3]
+
+
+def test_owner_checks_and_required_correction_audit(isolated_db):
+	from residency_scheduler import repository as repo
+	save_residents(pd.DataFrame([{"name": "Ada"}, {"name": "Ben"}]))
+	period = get_or_create_schedule_period(2026, 9)
+	repo.create_schedule_rule(period, 1, "city_of_hope", owner_id=1)
+	rule = int(repo.get_schedule_rules(period).iloc[0].id)
+	with pytest.raises(ValueError):
+		repo.update_schedule_rule(rule, period, 2, "away_rotation", owner_id=2)
+	with pytest.raises(ValueError):
+		repo.delete_schedule_rule(rule, period, owner_id=2)
+	with pytest.raises(ValueError, match="Explain"):
+		repo.delete_schedule_rule(rule, period, actor_email="admin@example.org")
+	repo.update_schedule_rule(rule, period, 1, "away_rotation", actor_email="admin@example.org", explanation="Rotation ended")
+	notice = repo.read_sql("SELECT * FROM notifications").iloc[0]
+	assert notice.resident_id == 1 and "Rotation ended" in notice.message
+	assert all(word in notice.audit for word in ("admin@example.org", "city_of_hope", "away_rotation"))

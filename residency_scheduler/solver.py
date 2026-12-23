@@ -206,6 +206,7 @@ def solve_period(period_id: int, max_time_seconds: int = 120, random_seed: int |
 		resident_id = int(row.resident_id)
 		target_count = int(row.target_count)
 		for group_index, group in enumerate(weekday_rule_groups(row, dates)):
+			target_count = 0 if row.rule_type == "city_of_hope" and group_index == 3 else int(row.target_count)
 			group_terms = []
 			for date_index, shift_dates in enumerate(group):
 				shift_vars = [works[(resident_id, work_date)] for work_date in shift_dates]

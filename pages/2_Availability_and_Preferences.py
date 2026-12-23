@@ -1,12 +1,15 @@
 from __future__ import annotations
 
-from datetime import date
+from calendar import monthrange
+from datetime import date, timedelta
 
 import pandas as pd
 import streamlit as st
 
+from residency_scheduler import repository as repo
 from residency_scheduler.auth import active_resident_id, is_administrator, require_page_auth
 from residency_scheduler.cache import (
+	clear_month_data_cache,
 	clear_schedule_request_cache,
 	get_cached_hard_schedule_requests_for_conflict_check,
 	get_cached_period,
@@ -32,28 +35,46 @@ from residency_scheduler.ui import (
 	render_user_guide,
 )
 
-REQUEST_TYPE_OPTIONS = [
-	"vacation",
-	"unavailable",
-	"approved_absence",
-	"medical_leave",
-	"prefer_off",
-	"prefer_work",
-	"assign",
-]
-RECURRING_TYPE_OPTIONS = ["prefer_off", "prefer_work"]
+REQUEST_TYPE_OPTIONS = ["prefer_off", "prefer_work"]
+PRIORITY_LABELS = {"soft": "Preferred", "hard": "Required"}
+PRIORITY_HELP = "Required entries must be met. Preferred entries may be missed to cover call or balance workloads."
+LABEL_HELP = "Optional context, such as Vacation or Conference. Labels do not affect scheduling."
+SPACING_OPTIONS = {
+	"default": "No preference",
+	"spread": "Spread my shifts out",
+	"dates": "Honor my requested dates",
+	"group": "Group my shifts together",
+}
+RULE_TYPES = {
+	"city_of_hope": (
+		"City of Hope rotation",
+		"One Friday and the immediately following Saturday in this month. Off call on every other date.",
+	),
+	"away_rotation": (
+		"Away rotation",
+		"Off call this month unless another required entry explicitly calls for a shift.",
+	),
+	"weekday_pair_count": (
+		"Other consecutive shift pairs",
+		"Choose how many times to work two consecutive weekdays in this month.",
+	),
+	"weekday_count": (
+		"Number of shifts on one weekday",
+		"Choose how many shifts to work on a particular weekday in this month.",
+	),
+}
 
 auth_session = require_page_auth()
 can_manage_schedule = is_administrator(auth_session)
-owner_id = None if can_manage_schedule else active_resident_id(auth_session)
+viewer_id = active_resident_id(auth_session)
+owner_id = None if can_manage_schedule else viewer_id
 if not can_manage_schedule and owner_id is None:
 	st.stop()
 
-dated_types = REQUEST_TYPE_OPTIONS if can_manage_schedule else [kind for kind in REQUEST_TYPE_OPTIONS if kind != "assign"]
-
 
 def _display_type(value: str) -> str:
-	return str(value).replace("_", " ").title()
+	names = {"prefer_off": "Off call", "prefer_work": "On call", "assign": "On call (assignment)"}
+	return names.get(value, str(value).replace("_", " ").title())
 
 
 def _display_date(value: date) -> str:
@@ -67,18 +88,40 @@ def _display_date_range(start_date: date, end_date: date) -> str:
 
 
 def _hard_conflict_warning(candidate_type: str, conflicts: list[dict]) -> str:
-	lines = ["**Conflicting hard availability or preferences:**"]
+	lines = ["**Conflicting required requests**"]
 	for conflict in conflicts:
 		lines.append(
-			f"- **{conflict['resident_name']}**: hard {_display_type(candidate_type)} conflicts with saved hard "
-			f"{_display_type(conflict['request_type'])} on "
+			f"- **{conflict['resident_name']}** has a conflicting "
+			f"{_display_type(conflict['request_type']).lower()} entry on "
 			f"**{_display_date_range(conflict['overlap_start'], conflict['overlap_end'])}**."
 		)
-	lines.append(
-		"A hard entry cannot require the same resident to both work and be off. "
-		"Review **User Guide: Availability and Preferences** at the top of this page."
-	)
+	lines.append(f"Resolve the conflict before saving this required {_display_type(candidate_type).lower()} entry.")
 	return "\n\n".join(lines)
+
+
+def _optional_text(value) -> str:
+	return str(value) if pd.notna(value) else ""
+
+
+def _correction_fields(priority: str, key: str) -> dict:
+	if not can_manage_schedule:
+		return {}
+	explanation = ""
+	if priority == "hard":
+		explanation = st.text_input(
+			"Explanation for this correction",
+			key=f"{key}_explanation",
+			help="The affected resident will receive this explanation.",
+		)
+	return {"actor_email": auth_session["email"], "explanation": explanation}
+
+
+def _delete_action(key: str, priority: str) -> tuple[bool, dict]:
+	if can_manage_schedule and priority == "hard":
+		with st.popover("Delete"):
+			fields = _correction_fields(priority, key)
+			return st.button("Confirm delete", key=key), fields
+	return st.button("Delete", key=key), _correction_fields(priority, key)
 
 
 def _filter_rows(frame: pd.DataFrame, resident: str, search: str, fields: list[str]) -> pd.DataFrame:
@@ -110,30 +153,22 @@ def _resident_label_for_id(options: dict[str, int], resident_id: int) -> str:
 
 
 period_id = render_page_header(
-	"Availability and Preferences",
-	"Add dated availability or reusable weekly preferences.",
+	"Availability & Preferences",
+	"Request time on or off call, set rotation rules, and choose how to space your shifts.",
 	month_location="requests",
 )
 render_user_guide(
-	"Availability and Preferences",
+	"Availability & Preferences",
 	"""
-	Use **Dated** for one date or a date range. Use **Recurring** for weekly prefer-off or prefer-work patterns.
-
-	- **Availability type:** vacation, unavailable, approved absence, medical leave, prefer off, prefer work, or assign.
-	- **Dates:** start and end dates are inclusive and refer to the date the call shift starts. Dated ranges may cross month boundaries and appear in every month they overlap.
-	- **Recurring preference:** applies on one weekday from its start date, either indefinitely or through an end date.
-	- **Priority:** hard entries must be honored. Soft entries influence the schedule but may be missed when needed. Dated prefer off/work defaults to soft; recurring preferences are always soft.
-	- **Description:** optional context shown with the saved entry.
-
-	For a single shift, select the date that the shift starts; the end date remains the same automatically. For example, a shift beginning at 6:00 PM on August 14 and ending at 7:00 AM on August 15 is entered as **August 14 through August 14**. A range of **August 14 through August 16** includes the shifts starting on August 14, August 15, and August 16.
-
-	Vacation, unavailable, approved absence, medical leave, and assign default to hard. Vacation ranges also add a soft prefer-work preference on the Thursday before vacation begins when that Thursday is in the generated month. A dated preference takes precedence over a recurring preference on the same resident and date. Duplicate preferences are evaluated once.
-
-	Deleting a dated or recurring entry removes only that saved entry. Recurring entries remain visible if a resident becomes inactive, but inactive residents are not included in solver inputs.
+	- **Dates & weekdays:** request one date, a range, or a recurring weekday. Start and end dates are inclusive and refer to the date each shift starts. For an overnight shift beginning August 14, enter **August 14 through August 14**. A range of **August 14 through August 16** includes three shift starts.
+	- **Monthly rules:** set an away rotation, City of Hope rotation, or a specific number of shifts or consecutive pairs for the selected month.
+	- **Required** requests must be met. **Preferred** requests are considered alongside coverage and fairness. Labels and descriptions are for reference.
+	- **Vacation Thursday:** use the checkbox on a dated off-call request to ask for the Thursday before vacation. The HH Vacation calendar adds its own requests automatically.
 	""",
 )
 
 all_residents = get_cached_residents(active_only=False)
+active_ids = set(all_residents.loc[all_residents["active"].astype(bool), "id"])
 if owner_id is not None:
 	all_residents = all_residents[all_residents["id"] == owner_id]
 active_residents = all_residents[all_residents["active"].astype(bool)].copy() if not all_residents.empty else all_residents
@@ -147,6 +182,10 @@ period = get_cached_period(period_id)
 default_date = date(int(period["year"]), int(period["month"]), 1)
 dated = get_cached_schedule_requests_for_editor(period_id)
 hard_request_snapshot = get_cached_hard_schedule_requests_for_conflict_check()
+hard_call_requests = hard_request_snapshot.loc[
+	hard_request_snapshot["request_type"].isin(repo.HARD_WORK_REQUEST_TYPES)
+	& hard_request_snapshot["resident_id"].isin(active_ids)
+]
 recurring = get_cached_recurring_preferences_for_editor()
 if owner_id is not None:
 	dated = dated[dated["resident_id"] == owner_id]
@@ -154,22 +193,55 @@ if owner_id is not None:
 	hard_request_snapshot = hard_request_snapshot[hard_request_snapshot["resident_id"] == owner_id]
 
 def can_edit_dated(row) -> bool:
-	return can_manage_schedule or (
-		row["request_type"] != "assign"
-		and not (row["request_type"] == "prefer_work" and row["priority"] == "hard")
+	return can_manage_schedule or row["request_type"] != "assign"
+
+
+def _warn_about_required_coverage(start: date, end: date, resident_id: int, edit_id: int | None) -> None:
+	month_end = default_date.replace(day=monthrange(default_date.year, default_date.month)[1])
+	day = max(default_date, start)
+	saved_calls = hard_call_requests.loc[hard_call_requests["id"] != edit_id]
+	while day <= min(end, month_end):
+		overlaps = saved_calls.loc[(saved_calls["start_date"] <= day) & (saved_calls["end_date"] >= day)]
+		if len(set(overlaps["resident_id"]) | {resident_id}) > int(period["required_count"]):
+			message = (
+				f"Required on-call requests exceed the available shifts on {_display_date(day)}. "
+				"An administrator can review the requests before generating the schedule."
+			)
+			if can_manage_schedule:
+				other_names = sorted(set(overlaps.loc[overlaps["resident_id"] != resident_id, "resident_name"]))
+				message += " Other required requests: " + ", ".join(other_names) + "."
+			st.warning(message)
+			return
+		day += timedelta(days=1)
+
+
+def _render_spacing() -> None:
+	if viewer_id is None:
+		return
+	key = f"resident_spacing_{viewer_id}"
+	persisted = repo.get_spacing_priority(viewer_id)
+	st.session_state.setdefault(key, persisted)
+	choice = st.selectbox(
+		"My scheduling priority",
+		list(SPACING_OPTIONS),
+		key=key,
+		format_func=SPACING_OPTIONS.__getitem__,
+		help="Applies after mandatory rules, vacation Thursday priority and annual fairness.",
 	)
+	if st.button("Save scheduling priority", disabled=choice == persisted):
+		try:
+			repo.set_spacing_priority(viewer_id, choice, owner_id=viewer_id)
+		except ValueError as exc:
+			st.error(str(exc))
+		else:
+			flash_success("Scheduling priority saved.")
+			st.rerun()
 
-metric_cols = st.columns(3)
-metric_cols[0].metric("Active residents", len(active_residents))
-metric_cols[1].metric("Dated this month", len(dated))
-metric_cols[2].metric("Recurring preferences", len(recurring))
 
-dated_tab, recurring_tab = st.tabs(
-	["Dated", "Recurring"],
-	default="Dated",
-	key="availability_preference_tabs",
-	on_change="rerun",
-)
+_render_spacing()
+dates_tab, monthly_tab = st.tabs(["Dates & weekdays", "Monthly rules"])
+with dates_tab:
+	dated_tab, recurring_tab = st.tabs(["Dated", "Recurring"])
 
 with dated_tab:
 	form_col, list_col = st.columns([1, 1], gap="large")
@@ -181,6 +253,8 @@ with dated_tab:
 	end_key = f"dated_end_{period_id}"
 	priority_key = f"dated_priority_{period_id}"
 	description_key = f"dated_description_{period_id}"
+	label_key = f"dated_label_{period_id}"
+	thursday_key = f"dated_thursday_{period_id}"
 
 	pending = st.session_state.pop(pending_key, None)
 	if pending is not None:
@@ -195,6 +269,11 @@ with dated_tab:
 		st.session_state[priority_key] = pending["priority"]
 		st.session_state[description_key] = pending["reason"]
 
+		st.session_state[label_key] = pending["label"]
+		st.session_state[thursday_key] = pending["request_thursday"]
+
+	st.session_state.setdefault(label_key, "")
+	st.session_state.setdefault(thursday_key, False)
 	st.session_state.setdefault(type_key, REQUEST_TYPE_OPTIONS[0])
 	st.session_state.setdefault(resident_key, next(iter(active_resident_options)))
 	st.session_state.setdefault(start_key, default_date)
@@ -219,6 +298,8 @@ with dated_tab:
 			"end_date": default_date,
 			"priority": default_priority_for_request_type(REQUEST_TYPE_OPTIONS[0]),
 			"reason": "",
+			"label": "",
+			"request_thursday": False,
 		}
 
 	def load_dated(row: pd.Series) -> None:
@@ -229,7 +310,9 @@ with dated_tab:
 			"start_date": row["start_date"],
 			"end_date": row["end_date"],
 			"priority": str(row["priority"]),
-			"reason": str(row["reason"] or ""),
+			"reason": _optional_text(row["reason"]),
+			"label": _optional_text(row.get("label")),
+			"request_thursday": bool(row.get("request_thursday", row["request_type"] == "vacation")),
 		}
 
 	def sync_dated_priority() -> None:
@@ -248,16 +331,30 @@ with dated_tab:
 			and int(current_edit_id) in {int(row["id"]) for _, row in dated.iterrows() if can_edit_dated(row)}
 		)
 		current_resident_options = all_resident_options if current_is_editing else active_resident_options
-		st.subheader("Edit Dated Availability" if current_is_editing else "+ Add Dated Availability")
-		request_type = st.selectbox("Availability type", dated_types, key=type_key, on_change=sync_dated_priority)
+		st.subheader("Edit dated request" if current_is_editing else "Request a date or range")
+		existing = dated.loc[dated["id"] == current_edit_id].iloc[0] if current_is_editing else None
+		types = REQUEST_TYPE_OPTIONS.copy()
+		if existing is not None and existing["request_type"] not in types:
+			types.append(existing["request_type"])
+		request_type = st.selectbox(
+			"Availability type", types, key=type_key, format_func=_display_type, on_change=sync_dated_priority,
+		)
 		resident_label = st.selectbox("Resident", list(current_resident_options), key=resident_key)
 		start_date = st.date_input("Start date", key=start_key, on_change=sync_dated_end)
 		end_date = st.date_input("End date", min_value=start_date, key=end_key)
-		priorities = ["soft"] if not can_manage_schedule and request_type == "prefer_work" else ["hard", "soft"]
-		if st.session_state.get(priority_key) not in priorities:
-			st.session_state[priority_key] = priorities[0]
-		priority = st.selectbox("Priority", priorities, key=priority_key)
+		priority = st.selectbox(
+			"Priority", list(PRIORITY_LABELS), key=priority_key, format_func=PRIORITY_LABELS.__getitem__, help=PRIORITY_HELP,
+		)
+		label = st.text_input("Label", key=label_key, help=LABEL_HELP)
 		description = st.text_input("Description", key=description_key)
+		request_thursday = False
+		if request_type not in {"prefer_work", "assign"}:
+			request_thursday = st.checkbox(
+				"Request Thursday before vacation",
+				key=thursday_key,
+				help="Ask to work the Thursday before this range to get post-call Friday off.",
+			)
+		correction = _correction_fields(existing["priority"], f"dated_edit_{current_edit_id}") if current_is_editing else {}
 		conflicts = find_hard_schedule_request_conflicts(
 			hard_request_snapshot,
 			current_resident_options[resident_label],
@@ -269,6 +366,8 @@ with dated_tab:
 		)
 		if conflicts:
 			st.warning(_hard_conflict_warning(request_type, conflicts))
+		elif priority == "hard" and request_type in repo.HARD_WORK_REQUEST_TYPES:
+			_warn_about_required_coverage(start_date, end_date, current_resident_options[resident_label], current_edit_id)
 		buttons = st.columns([1, 1]) if current_is_editing else [st.container()]
 		save = buttons[0].button(
 			"Save changes" if current_is_editing else "Add availability or preference",
@@ -293,6 +392,9 @@ with dated_tab:
 					priority,
 					description,
 					owner_id=owner_id,
+					label=label,
+					request_thursday=request_thursday,
+					**correction,
 				)
 			else:
 				create_schedule_request(
@@ -303,11 +405,12 @@ with dated_tab:
 					priority,
 					description,
 					owner_id=owner_id,
+					label=label,
+					request_thursday=request_thursday,
 				)
 		except ValueError as exc:
 			if str(exc).startswith("Conflicting hard requests"):
 				clear_schedule_request_cache()
-				st.rerun(scope="app")
 			st.error(str(exc))
 		else:
 			queue_dated_reset()
@@ -326,11 +429,12 @@ with dated_tab:
 			["All residents"] + sorted(dated["resident"].astype(str).unique().tolist()) if not dated.empty else ["All residents"],
 			key=f"dated_filter_{period_id}",
 		)
-		search = search_col.text_input("Search", key=f"dated_search_{period_id}", placeholder="Type, priority, description...")
+		search = search_col.text_input("Search", key=f"dated_search_{period_id}", placeholder="Type, label, description…")
 		shown = dated.copy()
 		if not shown.empty:
+			shown["label"] = shown.get("label", "")
 			shown["status"] = shown["resident_active"].map({1: "active", 0: "inactive", True: "active", False: "inactive"})
-			shown = _filter_rows(shown, resident_filter, search, ["resident", "request_type", "priority", "status", "reason"])
+			shown = _filter_rows(shown, resident_filter, search, ["resident", "request_type", "priority", "status", "reason", "label"])
 			shown = shown.sort_values(["start_date", "resident", "request_type", "id"])
 		if shown.empty:
 			st.info("No dated availability or preferences match this view.")
@@ -342,7 +446,11 @@ with dated_tab:
 					st.write(_display_type(row["request_type"]))
 					date_label = row["start_date"] if row["start_date"] == row["end_date"] else f"{row['start_date']} to {row['end_date']}"
 					st.caption(f"Dates: {date_label}")
-					st.caption(f"Priority: {str(row['priority']).title()}")
+					st.caption(PRIORITY_LABELS[row["priority"]])
+					if row["label"]:
+						st.caption(f"Label · {row['label']}")
+					if row.get("request_thursday", row["request_type"] == "vacation"):
+						st.caption("Pre-vacation Thursday requested")
 					if row["reason"]:
 						st.caption(f"Description: {row['reason']}")
 					with st.container(horizontal=True, gap="small"):
@@ -351,9 +459,10 @@ with dated_tab:
 						if st.button("Edit", key=f"edit_dated_{int(row['id'])}"):
 							load_dated(row)
 							st.rerun()
-						if st.button("Delete", key=f"delete_dated_{int(row['id'])}"):
+						delete, correction = _delete_action(f"delete_dated_{int(row['id'])}", row["priority"])
+						if delete:
 							try:
-								delete_schedule_request(int(row["id"]), owner_id=owner_id)
+								delete_schedule_request(int(row["id"]), owner_id=owner_id, **correction)
 							except ValueError as exc:
 								st.error(str(exc))
 								continue
@@ -374,6 +483,8 @@ with recurring_tab:
 	duration_key = "recurring_duration"
 	end_key = "recurring_end"
 	description_key = "recurring_description"
+	priority_key = "recurring_priority"
+	label_key = "recurring_label"
 
 	pending = st.session_state.pop(pending_key, None)
 	if pending is not None:
@@ -389,7 +500,12 @@ with recurring_tab:
 		st.session_state[end_key] = pending["end_date"]
 		st.session_state[description_key] = pending["reason"]
 
-	st.session_state.setdefault(type_key, RECURRING_TYPE_OPTIONS[0])
+		st.session_state[priority_key] = pending["priority"]
+		st.session_state[label_key] = pending["label"]
+
+	st.session_state.setdefault(priority_key, "soft")
+	st.session_state.setdefault(label_key, "")
+	st.session_state.setdefault(type_key, REQUEST_TYPE_OPTIONS[0])
 	st.session_state.setdefault(resident_key, next(iter(active_resident_options)))
 	st.session_state.setdefault(weekday_key, "Monday")
 	st.session_state.setdefault(start_key, default_date)
@@ -408,13 +524,15 @@ with recurring_tab:
 	def queue_recurring_reset() -> None:
 		st.session_state[pending_key] = {
 			"id": None,
-			"request_type": RECURRING_TYPE_OPTIONS[0],
+			"request_type": REQUEST_TYPE_OPTIONS[0],
 			"resident": next(iter(active_resident_options)),
 			"weekday": "Monday",
 			"start_date": default_date,
 			"duration": "Indefinite",
 			"end_date": default_date,
 			"reason": "",
+			"priority": "soft",
+			"label": "",
 		}
 
 	def load_recurring(row: pd.Series) -> None:
@@ -428,7 +546,9 @@ with recurring_tab:
 			"start_date": row["effective_start_date"],
 			"duration": "Ends on date" if bounded else "Indefinite",
 			"end_date": end_date if bounded else row["effective_start_date"],
-			"reason": str(row["reason"] or ""),
+			"reason": _optional_text(row["reason"]),
+			"priority": row["priority"],
+			"label": _optional_text(row.get("label")),
 		}
 
 	def sync_recurring_end() -> None:
@@ -444,7 +564,7 @@ with recurring_tab:
 		)
 		current_resident_options = all_resident_options if current_is_editing else active_resident_options
 		st.subheader("Edit Recurring Preference" if current_is_editing else "+ Add Recurring Preference")
-		request_type = st.selectbox("Preference type", RECURRING_TYPE_OPTIONS, key=type_key, format_func=_display_type)
+		request_type = st.selectbox("Preference type", REQUEST_TYPE_OPTIONS, key=type_key, format_func=_display_type)
 		resident_label = st.selectbox("Resident", list(current_resident_options), key=resident_key)
 		weekday_label = st.selectbox("Weekday", list(WEEKDAYS), key=weekday_key)
 		start_date = st.date_input("Start date", key=start_key, on_change=sync_recurring_end)
@@ -452,8 +572,13 @@ with recurring_tab:
 		end_date = None
 		if duration == "Ends on date":
 			end_date = st.date_input("End date", min_value=start_date, key=end_key)
+		priority = st.selectbox(
+			"Priority", list(PRIORITY_LABELS), key=priority_key, format_func=PRIORITY_LABELS.__getitem__, help=PRIORITY_HELP,
+		)
+		label = st.text_input("Label", key=label_key, help=LABEL_HELP)
 		description = st.text_input("Description", key=description_key)
-		st.caption("Priority: Soft")
+		existing = recurring.loc[recurring["id"] == current_edit_id].iloc[0] if current_is_editing else None
+		correction = _correction_fields(existing["priority"], f"recurring_edit_{current_edit_id}") if current_is_editing else {}
 		buttons = st.columns([1, 1]) if current_is_editing else [st.container()]
 		save = buttons[0].button(
 			"Save changes" if current_is_editing else "Add recurring preference",
@@ -477,6 +602,9 @@ with recurring_tab:
 					end_date,
 					description,
 					owner_id=owner_id,
+					priority=priority,
+					label=label,
+					**correction,
 				)
 			else:
 				create_recurring_preference(
@@ -487,6 +615,8 @@ with recurring_tab:
 					end_date,
 					description,
 					owner_id=owner_id,
+					priority=priority,
+					label=label,
 				)
 		except ValueError as exc:
 			st.error(str(exc))
@@ -507,16 +637,17 @@ with recurring_tab:
 			["All residents"] + sorted(recurring["resident"].astype(str).unique().tolist()) if not recurring.empty else ["All residents"],
 			key="recurring_filter",
 		)
-		search = search_col.text_input("Search", key="recurring_search", placeholder="Weekday, type, description...")
+		search = search_col.text_input("Search", key="recurring_search", placeholder="Weekday, label, description…")
 		shown = recurring.copy()
 		if not shown.empty:
+			shown["label"] = shown.get("label", "")
 			shown["weekday_name"] = shown["weekday"].map(WEEKDAY_NAMES)
 			shown["status"] = shown["resident_active"].map({1: "active", 0: "inactive", True: "active", False: "inactive"})
 			shown = _filter_rows(
 				shown,
 				resident_filter,
 				search,
-				["resident", "request_type", "weekday_name", "priority", "status", "reason"],
+				["resident", "request_type", "weekday_name", "priority", "status", "reason", "label"],
 			)
 			shown = shown.sort_values(["effective_start_date", "resident", "weekday", "request_type", "id"])
 		if shown.empty:
@@ -529,16 +660,19 @@ with recurring_tab:
 					st.write(_display_type(row["request_type"]))
 					end_label = row["effective_end_date"] if pd.notna(row["effective_end_date"]) else "Indefinite"
 					st.caption(f"Every {WEEKDAY_NAMES[int(row['weekday'])]} · {row['effective_start_date']} to {end_label}")
-					st.caption("Priority: Soft")
+					st.caption(PRIORITY_LABELS[row["priority"]])
+					if row["label"]:
+						st.caption(f"Label · {row['label']}")
 					if row["reason"]:
 						st.caption(f"Description: {row['reason']}")
 					with st.container(horizontal=True, gap="small"):
 						if st.button("Edit", key=f"edit_recurring_{int(row['id'])}"):
 							load_recurring(row)
 							st.rerun()
-						if st.button("Delete", key=f"delete_recurring_{int(row['id'])}"):
+						delete, correction = _delete_action(f"delete_recurring_{int(row['id'])}", row["priority"])
+						if delete:
 							try:
-								delete_recurring_preference(int(row["id"]), owner_id=owner_id)
+								delete_recurring_preference(int(row["id"]), owner_id=owner_id, **correction)
 							except ValueError as exc:
 								st.error(str(exc))
 								continue
@@ -547,3 +681,135 @@ with recurring_tab:
 							clear_schedule_request_cache()
 							flash_success("Recurring preference deleted.")
 							st.rerun()
+
+
+def _rule_summary(row) -> str:
+	if row.rule_type == "weekday_count":
+		return f"{row.target_count:g} shifts on {WEEKDAY_NAMES[row.weekday]}"
+	if row.rule_type == "weekday_pair_count":
+		return f"{row.target_count:g} {WEEKDAY_NAMES[row.weekday]}–{WEEKDAY_NAMES[row.paired_weekday]} pairs"
+	return RULE_TYPES[row.rule_type][0]
+
+
+def _render_monthly_rules() -> None:
+	rules = repo.get_schedule_rules(period_id)
+	if owner_id is not None:
+		rules = rules[rules["resident_id"] == owner_id]
+	form_col, list_col = st.columns([1, 1], gap="large")
+	prefix = f"monthly_{period_id}_"
+
+	def initialize(row=None) -> None:
+		values = {
+			"edit_id": int(row.id) if row else None,
+			"resident": _resident_label_for_id(all_resident_options, int(row.resident_id)) if row else next(iter(active_resident_options)),
+			"type": row.rule_type if row else "city_of_hope",
+			"weekday": WEEKDAY_NAMES.get(row.weekday, "Friday") if row else "Friday",
+			"paired_weekday": WEEKDAY_NAMES.get(row.paired_weekday, "Saturday") if row else "Saturday",
+			"count": int(row.target_count) if row and pd.notna(row.target_count) else 1,
+			"priority": row.priority if row else "hard",
+			"label": _optional_text(getattr(row, "label", "")),
+			"description": _optional_text(row.reason) if row else "",
+		}
+		for name, value in values.items():
+			st.session_state[prefix + name] = value
+
+	edit_id = st.session_state.get(prefix + "edit_id")
+	editing = next((row for row in rules.itertuples() if row.id == edit_id), None)
+	if st.session_state.pop(prefix + "reset", False) or prefix + "type" not in st.session_state or (edit_id is not None and editing is None):
+		initialize()
+		edit_id = editing = None
+
+	with form_col:
+		st.subheader("Edit monthly rule" if editing else "Add a monthly rule")
+		rule_type = st.selectbox(
+			"Rule type", list(RULE_TYPES), key=prefix + "type",
+			format_func=lambda value: RULE_TYPES[value][0],
+		)
+		st.caption(RULE_TYPES[rule_type][1])
+		options = all_resident_options if editing else active_resident_options
+		resident = st.selectbox("Resident", list(options), key=prefix + "resident")
+		weekday = paired_weekday = target_count = None
+		if rule_type in {"weekday_count", "weekday_pair_count"}:
+			weekday = WEEKDAYS[st.selectbox("Weekday", list(WEEKDAYS), key=prefix + "weekday")]
+			if rule_type == "weekday_pair_count":
+				paired_weekday = WEEKDAYS[st.selectbox("Following weekday", list(WEEKDAYS), key=prefix + "paired_weekday")]
+			target_count = st.number_input("Number of pairs" if paired_weekday is not None else "Number of shifts",
+				min_value=0, step=1, key=prefix + "count")
+		priority = st.selectbox(
+			"Priority", list(PRIORITY_LABELS), key=prefix + "priority",
+			format_func=PRIORITY_LABELS.__getitem__, help=PRIORITY_HELP,
+		)
+		label = st.text_input("Label", key=prefix + "label", help=LABEL_HELP)
+		reason = st.text_input("Description", key=prefix + "description")
+		correction = _correction_fields(editing.priority, f"monthly_edit_{edit_id}") if editing else {}
+		with st.container(horizontal=True, gap="small"):
+			save = st.button("Save changes" if editing else "Add monthly rule", key=prefix + "save", type="primary")
+			if editing:
+				st.button("Cancel", key=prefix + "cancel", on_click=initialize)
+		if save:
+			values = dict(
+				period_id=period_id, resident_id=options[resident], rule_type=rule_type, weekday=weekday,
+				paired_weekday=paired_weekday, target_count=target_count, priority=priority,
+				reason=reason, label=label, owner_id=owner_id,
+			)
+			try:
+				if editing:
+					repo.update_schedule_rule(rule_id=edit_id, **values, **correction)
+				else:
+					repo.create_schedule_rule(**values)
+			except ValueError as exc:
+				st.error(str(exc))
+			else:
+				st.session_state[prefix + "reset"] = True
+				clear_month_data_cache()
+				flash_success("Monthly rule saved.")
+				st.rerun()
+
+	with list_col:
+		st.subheader("Saved monthly rules")
+		if rules.empty:
+			st.info("No monthly rules for this month.")
+		for row in rules.itertuples():
+			with st.container(border=True):
+				st.markdown(f"**{row.resident_name}**")
+				st.write(_rule_summary(row))
+				st.caption(PRIORITY_LABELS[row.priority])
+				label = _optional_text(getattr(row, "label", ""))
+				if label:
+					st.caption(f"Label · {label}")
+				if row.reason:
+					st.caption(f"Description: {row.reason}")
+				with st.container(horizontal=True, gap="small"):
+					st.button("Edit", key=f"edit_rule_{row.id}", on_click=initialize, args=(row,))
+					delete, correction = _delete_action(f"delete_rule_{row.id}", row.priority)
+					if delete:
+						try:
+							repo.delete_schedule_rule(row.id, period_id, owner_id=owner_id, **correction)
+						except ValueError as exc:
+							st.error(str(exc))
+						else:
+							if edit_id == row.id:
+								st.session_state[prefix + "reset"] = True
+							clear_month_data_cache()
+							flash_success("Monthly rule deleted.")
+							st.rerun()
+
+
+with monthly_tab:
+	_render_monthly_rules()
+
+with dates_tab:
+	st.subheader("Automatic requests from HH Vacation")
+	year_month = f"{default_date:%Y-%m}"
+	imported = repo.imported_requests(year_month)
+	if not imported.empty and owner_id is not None:
+		imported = imported[imported["resident_id"] == owner_id]
+	if imported.empty:
+		st.info("No imported vacation requests for this month.")
+	else:
+		st.caption("Imported dates are required time off. Pre-vacation Thursdays are requested automatically.")
+		table = imported.rename(columns={
+			"resident_name": "Resident", "start_date": "Vacation starts", "end_date": "Vacation ends",
+			"thursday": "Pre-vacation Thursday",
+		})
+		st.dataframe(table[["Resident", "Vacation starts", "Vacation ends", "Pre-vacation Thursday"]], hide_index=True)

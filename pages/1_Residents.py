@@ -4,14 +4,14 @@ import pandas as pd
 import streamlit as st
 from urllib.parse import quote
 
-from residency_scheduler.auth import require_page_auth
+from residency_scheduler.auth import ADMIN_EMAIL, is_administrator, require_page_auth
 from residency_scheduler.colors import RESIDENT_COLOR_PALETTE
 from residency_scheduler.cache import clear_all_data_caches
 from residency_scheduler.db import get_database_url
 from residency_scheduler.repository import StaleRosterError, get_residents, save_residents
 from residency_scheduler.ui import flash_error, flash_success, render_page_header, render_user_guide
 
-require_page_auth(administrator_only=True)
+can_manage_roster = is_administrator(require_page_auth())
 
 def color_swatch_data_uri(color: str | None) -> str:
 	if not color:
@@ -47,14 +47,30 @@ def _restore_hidden_ids(edited: pd.DataFrame, original: pd.DataFrame) -> pd.Data
 	restored["id"] = ids
 	return restored
 
-render_page_header("Residents", "Maintain the active resident roster used by the scheduler.")
+render_page_header("Residents", "View the active call roster and who administers it.")
+
+if not can_manage_roster:
+	active = get_residents(active_only=True)
+	if active.empty:
+		st.info("No active residents.")
+	else:
+		roster = active[["name", "weight"]].rename(columns={"name": "Resident", "weight": "PGY"})
+		roster["Role"] = [
+			"Administrator" if is_administrator({"email": email}) else "Resident"
+			for email in active["email"]
+		]
+		st.dataframe(roster, hide_index=True)
+	if active.empty or not any(is_administrator({"email": email}) for email in active["email"]):
+		st.caption(f"Schedule administrator · {ADMIN_EMAIL}")
+	st.stop()
+
 render_user_guide(
 	"Residents",
 	"""
 	Use this page to maintain the roster that the scheduler can assign.
 
 	- **Name:** the resident name shown in dropdowns, schedules, and calendar events.
-	- **PGY:** postgraduate year level from 1 through 5. Higher PGY levels are protected from surplus total shifts and surplus shifts within each day category when feasible.
+	- **PGY:** postgraduate year level from 1 through 5. Seniority breaks ties in ordinary scheduling.
 	- **Min/Max:** optional monthly shift bounds. Min asks the solver to reach at least that many shifts; Max prevents assignments above the limit.
 	- **Email:** contact reference and app access control. An active resident with a unique roster email can sign in.
 	- **Color/Swatch:** the color used for that resident in the schedule calendar. Colors must be unique.
@@ -72,6 +88,8 @@ if snapshot is None or snapshot[0] != database_url:
 original = snapshot[1]
 existing = original.copy()
 active_existing = existing[existing["active"].astype(int) == 1] if not existing.empty else existing
+admin_names = [row.name for row in active_existing.itertuples() if is_administrator({"email": row.email})]
+st.caption("Schedule administrator · " + (", ".join(admin_names) if admin_names else ADMIN_EMAIL))
 
 if existing.empty:
 	existing = pd.DataFrame(

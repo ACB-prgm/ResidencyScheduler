@@ -70,7 +70,6 @@ def unauthorized_session() -> dict:
 		"pages/0_Home.py",
 		"pages/1_Residents.py",
 		"pages/2_Availability_and_Preferences.py",
-		"pages/3_Scheduling_Rules.py",
 		"pages/4_Generate_Schedule.py",
 	],
 )
@@ -88,7 +87,6 @@ def test_streamlit_script_loads_authenticated_without_exceptions(isolated_db, sc
 		"pages/0_Home.py",
 		"pages/1_Residents.py",
 		"pages/2_Availability_and_Preferences.py",
-		"pages/3_Scheduling_Rules.py",
 		"pages/4_Generate_Schedule.py",
 	],
 )
@@ -150,8 +148,7 @@ def test_home_defaults_to_current_year_month(isolated_db):
 		("app.py", "User Guide: Home"),
 		("pages/0_Home.py", "User Guide: Home"),
 		("pages/1_Residents.py", "User Guide: Residents"),
-		("pages/2_Availability_and_Preferences.py", "User Guide: Availability and Preferences"),
-		("pages/3_Scheduling_Rules.py", "User Guide: Scheduling Rules"),
+		("pages/2_Availability_and_Preferences.py", "User Guide: Availability & Preferences"),
 		("pages/4_Generate_Schedule.py", "User Guide: View and Generate Schedule"),
 	],
 )
@@ -320,37 +317,22 @@ def test_availability_guide_explains_inclusive_shift_start_dates(isolated_db):
 	app.run(timeout=5)
 
 	guide_text = "\n".join(item.value for item in app.markdown)
-	assert "start and end dates are inclusive" in guide_text
+	assert "Start and end dates are inclusive" in guide_text
 	assert "August 14 through August 14" in guide_text
 	assert "August 14 through August 16" in guide_text
 
 
-def test_standalone_help_expanders_are_removed(isolated_db):
-	availability = AppTest.from_file(str(ROOT / "pages/2_Availability_and_Preferences.py"))
-	availability.session_state[AUTH_SESSION_KEY] = authenticated_session()
-	availability.run(timeout=5)
-	assert "Priority rules" not in [item.label for item in availability.expander]
-
-	rules = AppTest.from_file(str(ROOT / "pages/3_Scheduling_Rules.py"))
-	rules.session_state[AUTH_SESSION_KEY] = authenticated_session()
-	rules.run(timeout=5)
-	assert "Rule examples" not in [item.label for item in rules.expander]
-
-
-def test_scheduling_rules_page_renders_rule_builder(isolated_db):
-	app = AppTest.from_file(str(ROOT / "pages/3_Scheduling_Rules.py"))
+def test_availability_renders_monthly_rule_builder(isolated_db):
+	app = AppTest.from_file(str(ROOT / "pages/2_Availability_and_Preferences.py"))
 	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
 	app.run(timeout=5)
 
 	assert not app.exception
-	selectbox_labels = [item.label for item in app.selectbox]
-	number_labels = [item.label for item in app.number_input]
-	button_labels = [item.label for item in app.button]
-	assert "Rule type" in selectbox_labels
-	assert "Resident" in selectbox_labels
-	assert "Priority" in selectbox_labels
-	assert "Target count" in number_labels
-	assert "Save scheduling rules" not in button_labels
+	assert "Priority rules" not in [item.label for item in app.expander]
+	assert "Rule examples" not in [item.label for item in app.expander]
+	assert next(item for item in app.selectbox if item.label == "Rule type").value == "city_of_hope"
+	assert "Add monthly rule" in [button.label for button in app.button]
+	assert not app.number_input
 
 
 def test_availability_resident_selection_persists_and_saves(isolated_db):
@@ -395,22 +377,21 @@ def test_availability_live_hard_conflict_disables_save_and_soft_clears_warning(i
 	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
 	app.run(timeout=5)
 
-	next(item for item in app.selectbox if item.label == "Availability type").select("assign")
+	next(item for item in app.selectbox if item.label == "Availability type").select("prefer_work")
 	app.run(timeout=5)
 	next(item for item in app.selectbox if item.label == "Priority").select("hard")
 	app.run(timeout=5)
 
 	save = next(button for button in app.button if button.label == "Add availability or preference")
 	assert save.disabled
-	assert any("hard Assign conflicts with saved hard Vacation" in item.value for item in app.warning)
-	assert any("User Guide: Availability and Preferences" in item.value for item in app.warning)
+	assert any("conflicting vacation entry" in item.value for item in app.warning)
 
 	next(item for item in app.selectbox if item.label == "Priority").select("soft")
 	app.run(timeout=5)
 
 	save = next(button for button in app.button if button.label == "Add availability or preference")
 	assert not save.disabled
-	assert not any("Conflicting hard availability or preferences" in item.value for item in app.warning)
+	assert not any("Conflicting required requests" in item.value for item in app.warning)
 
 
 def test_availability_live_conflict_check_excludes_row_being_edited(isolated_db):
@@ -425,7 +406,7 @@ def test_availability_live_conflict_check_excludes_row_being_edited(isolated_db)
 
 	save = next(button for button in app.button if button.label == "Save changes")
 	assert not save.disabled
-	assert not any("Conflicting hard availability or preferences" in item.value for item in app.warning)
+	assert not any("Conflicting required requests" in item.value for item in app.warning)
 
 
 def test_availability_page_edits_existing_row(isolated_db):
@@ -454,6 +435,7 @@ def test_availability_page_edits_existing_row(isolated_db):
 	app.run(timeout=5)
 	assert "Save changes" in [button.label for button in app.button]
 	next(item for item in app.text_input if item.label == "Description").set_value("Updated reason")
+	next(item for item in app.text_input if item.label == "Explanation for this correction").set_value("Resolve coverage conflict")
 	app.run(timeout=5)
 	assert "Save changes" in [button.label for button in app.button]
 	next(button for button in app.button if button.label == "Save changes").click()
@@ -473,8 +455,7 @@ def test_availability_page_renders_dated_and_recurring_workflows(isolated_db):
 	app.run(timeout=5)
 
 	assert not app.exception
-	assert [tab.label for tab in app.tabs] == ["Dated", "Recurring"]
-	assert app.session_state["availability_preference_tabs"] == "Dated"
+	assert {tab.label for tab in app.tabs} == {"Dates & weekdays", "Monthly rules", "Dated", "Recurring"}
 	assert "Add recurring preference" in [button.label for button in app.button]
 	assert "Description" in [item.label for item in app.text_input]
 	assert "Reason" not in [item.label for item in app.text_input]
@@ -486,7 +467,7 @@ def test_availability_page_adds_recurring_preference(isolated_db):
 	app.run(timeout=5)
 
 	resident_inputs = [item for item in app.selectbox if item.label == "Resident"]
-	assert len(resident_inputs) == 2
+	assert len(resident_inputs) == 3
 	resident_inputs[1].select("Ben")
 	next(item for item in app.selectbox if item.label == "Preference type").select("prefer_work")
 	next(item for item in app.selectbox if item.label == "Weekday").select("Wednesday")
@@ -535,10 +516,10 @@ def test_availability_page_cancel_exits_edit_mode(isolated_db):
 	assert "Add availability or preference" in [button.label for button in app.button]
 
 
-def test_scheduling_rules_page_edits_existing_rule(isolated_db):
+def test_monthly_rules_edits_existing_rule(isolated_db):
 	period_id = get_or_create_schedule_period(date.today().year, date.today().month, required_count=1)
 	create_schedule_rule(period_id, 2, "weekday_count", weekday=4, target_count=1, priority="hard", reason="Original")
-	app = AppTest.from_file(str(ROOT / "pages/3_Scheduling_Rules.py"))
+	app = AppTest.from_file(str(ROOT / "pages/2_Availability_and_Preferences.py"))
 	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
 	app.run(timeout=5)
 
@@ -548,10 +529,11 @@ def test_scheduling_rules_page_edits_existing_rule(isolated_db):
 	app.run(timeout=5)
 
 	assert not app.exception
-	assert next(item for item in app.selectbox if item.label == "Rule type").value == "Weekday count"
-	assert next(item for item in app.selectbox if item.label == "Resident").value == "Ben"
-	next(item for item in app.selectbox if item.label == "Rule type").select("Away rotation")
+	assert next(item for item in app.selectbox if item.label == "Rule type").value == "weekday_count"
+	assert next(item for item in app.selectbox if str(item.key).startswith("monthly_") and item.label == "Resident").value == "Ben"
+	next(item for item in app.selectbox if item.label == "Rule type").select("away_rotation")
 	app.run(timeout=5)
+	next(item for item in app.text_input if item.label == "Explanation for this correction").set_value("Changed rotation")
 	next(button for button in app.button if button.label == "Save changes").click()
 	app.run(timeout=5)
 
@@ -561,10 +543,10 @@ def test_scheduling_rules_page_edits_existing_rule(isolated_db):
 	assert int(rules.iloc[0]["resident_id"]) == 2
 
 
-def test_scheduling_rules_page_cancel_exits_edit_mode(isolated_db):
+def test_monthly_rules_cancel_exits_edit_mode(isolated_db):
 	period_id = get_or_create_schedule_period(date.today().year, date.today().month, required_count=1)
 	create_schedule_rule(period_id, 1, "weekday_count", weekday=4, target_count=1, priority="hard", reason="Original")
-	app = AppTest.from_file(str(ROOT / "pages/3_Scheduling_Rules.py"))
+	app = AppTest.from_file(str(ROOT / "pages/2_Availability_and_Preferences.py"))
 	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
 	app.run(timeout=5)
 	next(button for button in app.button if button.label == "Edit").click()
@@ -573,7 +555,7 @@ def test_scheduling_rules_page_cancel_exits_edit_mode(isolated_db):
 	app.run(timeout=5)
 
 	assert not app.exception
-	assert "Add rule" in [button.label for button in app.button]
+	assert "Add monthly rule" in [button.label for button in app.button]
 
 
 def test_resident_views_schedule_and_manages_only_own_availability(isolated_db):
@@ -582,11 +564,11 @@ def test_resident_views_schedule_and_manages_only_own_availability(isolated_db):
 	ben_id = create_schedule_request(2, "2026-09-02", "2026-09-02", "prefer_off", "soft")
 	save_assignments(period_id, [{"work_date": "2026-09-01", "resident_id": 1}])
 
-	for script in ("pages/1_Residents.py", "pages/3_Scheduling_Rules.py"):
-		app = AppTest.from_file(script)
-		app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")
-		app.run()
-		assert app.error[0].value == "Only the administrator can manage schedules."
+	app = AppTest.from_file("pages/1_Residents.py")
+	app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")
+	app.run()
+	assert not app.exception
+	assert "Save residents" not in [button.label for button in app.button]
 
 	app = AppTest.from_file("pages/4_Generate_Schedule.py")
 	app.session_state[AUTH_SESSION_KEY] = authenticated_session("ada@example.com")

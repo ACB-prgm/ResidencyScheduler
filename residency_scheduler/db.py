@@ -234,6 +234,12 @@ def init_db() -> None:
 				_prepare_schema(conn)
 				legacy = not _table_exists(conn, "schedule_versions")
 				conn.run_script(_schema_sql(conn.dialect))
+				for table in ("schedule_rules", "schedule_requests", "recurring_preferences"):
+					if "label" not in _table_columns(conn, table):
+						conn.execute(f"ALTER TABLE {table} ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+				if "request_thursday" not in _table_columns(conn, "schedule_requests"):
+					conn.execute("ALTER TABLE schedule_requests ADD COLUMN request_thursday INTEGER NOT NULL DEFAULT 0")
+					conn.execute("UPDATE schedule_requests SET request_thursday=1 WHERE request_type='vacation'")
 				if legacy:
 					conn.execute("""INSERT INTO schedule_versions(period_id, kind, payload)
 						SELECT DISTINCT period_id, 'unverified', '[]' FROM assignments""")
@@ -427,6 +433,21 @@ def _schema_sql(dialect: str) -> str:
 		UNIQUE(period_id, work_date, resident_id)
 	);
 
+	CREATE TABLE IF NOT EXISTS notifications (
+		id {id_type},
+		resident_id INTEGER NOT NULL REFERENCES residents(id),
+		message TEXT NOT NULL,
+		audit TEXT,
+		email_status TEXT NOT NULL DEFAULT 'pending',
+		created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	);
+	CREATE TABLE IF NOT EXISTS vacations (
+		resident_id INTEGER NOT NULL REFERENCES residents(id),
+		start_date TEXT NOT NULL,
+		end_date TEXT NOT NULL,
+		thursday TEXT NOT NULL,
+		PRIMARY KEY(resident_id, start_date)
+	);
 	CREATE TABLE IF NOT EXISTS schedule_versions (
 		id {id_type},
 		period_id INTEGER NOT NULL REFERENCES schedule_periods(id),

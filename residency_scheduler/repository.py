@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import calendar
+from contextlib import contextmanager
 import json
 import re
 from datetime import date, timedelta
@@ -25,7 +26,7 @@ HARD_DEFAULT_REQUEST_TYPES = HARD_UNAVAILABLE_TYPES | {"assign"}
 SOFT_DEFAULT_REQUEST_TYPES = {"prefer_off", "prefer_work"}
 RECURRING_PREFERENCE_TYPES = {"prefer_off", "prefer_work"}
 PRIORITIES = {"hard", "soft"}
-SCHEDULE_RULE_TYPES = {"weekday_count", "weekday_pair_count", "away_rotation"}
+SCHEDULE_RULE_TYPES = {"city_of_hope", "weekday_count", "weekday_pair_count", "away_rotation"}
 WEEKDAYS = {
 	"Monday": 0,
 	"Tuesday": 1,
@@ -308,7 +309,7 @@ def get_recurring_preferences_for_editor() -> pd.DataFrame:
 		"""
 		SELECT rp.id, rp.resident_id, r.name AS resident,
 			rp.request_type, rp.weekday, rp.effective_start_date, rp.effective_end_date,
-			rp.priority, rp.reason, r.active AS resident_active
+			rp.priority, rp.reason, rp.label, r.active AS resident_active
 		FROM recurring_preferences rp
 		JOIN residents r ON r.id = rp.resident_id
 		ORDER BY rp.effective_start_date, r.name, rp.weekday, rp.request_type, rp.id
@@ -324,7 +325,7 @@ def get_recurring_preferences_for_editor() -> pd.DataFrame:
 		"effective_end_date",
 		"priority",
 		"reason",
-		"resident_active",
+		"resident_active", "label",
 	]
 	if preferences.empty:
 		return pd.DataFrame(columns=columns)
@@ -351,6 +352,45 @@ def get_recurring_preferences_for_period(period_id: int) -> pd.DataFrame:
 	)
 
 
+def imported_requests(year_month):
+	return read_sql("""SELECT v.*, r.name AS resident_name FROM vacations v JOIN residents r ON r.id=v.resident_id
+		WHERE r.active=1 AND substr(v.thursday,1,7)<=? AND substr(v.end_date,1,7)>=?
+		ORDER BY v.start_date, r.name""", (year_month, year_month))
+
+
+def get_spacing_priority(resident_id):
+	return get_app_state(f"spacing:{resident_id}") or "default"
+
+
+def set_spacing_priority(resident_id, priority, *, owner_id=None):
+	if owner_id is not None and resident_id != owner_id:
+		raise ValueError("You can only set your own scheduling priority.")
+	if priority not in {"spread", "group", "dates", "default"}:
+		raise ValueError("Choose a scheduling priority.")
+	set_app_state(f"spacing:{resident_id}", priority)
+
+
+@contextmanager
+def _editing(table, key, owner_id, actor_email, explanation):
+	with scheduling_transaction() as conn:
+		query = f"SELECT * FROM {table} WHERE id=?"
+		before = conn.execute(query, (int(key),)).fetchone()
+		if not before or (owner_id is not None and before["resident_id"] != owner_id):
+			raise ValueError("Entry was not found or is no longer available to edit.")
+		yield conn
+		if actor_email and before["priority"] == "hard":
+			if not explanation.strip():
+				raise ValueError("Explain the correction to this required request.")
+			after = conn.execute(query, (int(key),)).fetchone()
+			audit = json.dumps(dict(actor=actor_email, table=table, before=before, after=after, explanation=explanation))
+			affected = {before["resident_id"]}
+			if after:
+				affected.add(after["resident_id"])
+			for rid in affected:
+				conn.execute("INSERT INTO notifications(resident_id, message, audit) VALUES (?, ?, ?)",
+					(rid, f"An administrator corrected required request #{key}. {explanation}", audit))
+
+
 def create_recurring_preference(
 	resident_id: int,
 	request_type: str,
@@ -359,10 +399,11 @@ def create_recurring_preference(
 	effective_end_date: date | str | None = None,
 	reason: str | None = None,
 	*,
-	owner_id: int | None = None,
-) -> int:
+	owner_id: int | None = None, label="", priority="soft") -> int:
 	if owner_id is not None and int(resident_id) != owner_id:
 		raise ValueError("You can only manage your own availability.")
+	if priority not in PRIORITIES:
+		raise ValueError("Choose Preferred or Required.")
 	request_type, weekday, start, end = _coerce_recurring_preference_values(
 		request_type,
 		weekday,
@@ -376,12 +417,12 @@ def create_recurring_preference(
 		cursor = conn.execute(
 			"""
 			INSERT INTO recurring_preferences (
-				resident_id, request_type, weekday, effective_start_date, effective_end_date, priority, reason
+				resident_id, request_type, weekday, effective_start_date, effective_end_date, priority, reason, label
 			)
-			VALUES (?, ?, ?, ?, ?, 'soft', ?)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			RETURNING id
 			""",
-			(int(resident_id), request_type, weekday, start.isoformat(), end.isoformat() if end else None, reason or ""),
+			(int(resident_id), request_type, weekday, start.isoformat(), end.isoformat() if end else None, priority, reason or "", label),
 		)
 		return int(cursor.fetchone()["id"])
 
@@ -395,10 +436,11 @@ def update_recurring_preference(
 	effective_end_date: date | str | None = None,
 	reason: str | None = None,
 	*,
-	owner_id: int | None = None,
-) -> None:
+	owner_id: int | None = None, label="", priority="soft", actor_email=None, explanation="") -> None:
 	if owner_id is not None and int(resident_id) != owner_id:
 		raise ValueError("You can only manage your own availability.")
+	if priority not in PRIORITIES:
+		raise ValueError("Choose Preferred or Required.")
 	request_type, weekday, start, end = _coerce_recurring_preference_values(
 		request_type,
 		weekday,
@@ -415,12 +457,12 @@ def update_recurring_preference(
 	active_resident_ids = set(get_residents(active_only=True)["id"].astype(int).tolist())
 	if int(resident_id) not in active_resident_ids and int(resident_id) != int(current["resident_id"]):
 		raise ValueError("Select a valid active resident.")
-	with get_connection() as conn:
+	with _editing("recurring_preferences", preference_id, owner_id, actor_email, explanation) as conn:
 		cursor = conn.execute(
 			"""
 			UPDATE recurring_preferences
 			SET resident_id = ?, request_type = ?, weekday = ?, effective_start_date = ?,
-				effective_end_date = ?, priority = 'soft', reason = ?, updated_at = CURRENT_TIMESTAMP
+				effective_end_date = ?, priority = ?, label = ?, reason = ?, updated_at = CURRENT_TIMESTAMP
 			WHERE id = ? AND resident_id = COALESCE(?, resident_id)
 			""",
 			(
@@ -429,7 +471,7 @@ def update_recurring_preference(
 				weekday,
 				start.isoformat(),
 				end.isoformat() if end else None,
-				reason or "",
+				priority, label, reason or "",
 				int(preference_id),
 				owner_id,
 			),
@@ -438,8 +480,8 @@ def update_recurring_preference(
 			raise ValueError(f"Recurring preference #{preference_id} was not found.")
 
 
-def delete_recurring_preference(preference_id: int, *, owner_id: int | None = None) -> None:
-	with get_connection() as conn:
+def delete_recurring_preference(preference_id: int, *, owner_id: int | None = None, actor_email=None, explanation="") -> None:
+	with _editing("recurring_preferences", preference_id, owner_id, actor_email, explanation) as conn:
 		cursor = conn.execute(
 			"DELETE FROM recurring_preferences WHERE id = ? AND resident_id = COALESCE(?, resident_id)",
 			(int(preference_id), owner_id),
@@ -469,19 +511,19 @@ def _coerce_recurring_preference_values(
 	return request_type, weekday, start, end
 
 
-def get_schedule_requests_for_period(period_id: int) -> pd.DataFrame:
+def get_schedule_requests_for_period(period_id: int, *, lookahead=False) -> pd.DataFrame:
 	month_start, month_end = period_date_bounds(period_id)
 	return read_sql(
 		"""
 		SELECT sr.id, sr.resident_id, r.name AS resident_name,
 			sr.start_date, sr.end_date, sr.request_type, sr.priority, sr.reason,
-			sr.updated_at, r.active AS resident_active
+			sr.label, sr.request_thursday, sr.updated_at, r.active AS resident_active
 		FROM schedule_requests sr
 		JOIN residents r ON r.id = sr.resident_id
-		WHERE sr.start_date <= ? AND sr.end_date >= ?
+		WHERE (sr.start_date <= ? OR (sr.request_thursday=1 AND sr.start_date<=?)) AND sr.end_date >= ?
 		ORDER BY sr.start_date, sr.end_date, r.name, sr.request_type
 		""",
-		(month_end, month_start),
+		(month_end, (date.fromisoformat(month_end) + timedelta(days=7 if lookahead else 0)).isoformat(), month_start),
 	)
 
 
@@ -500,7 +542,7 @@ def get_schedule_requests_for_editor(period_id: int) -> pd.DataFrame:
 		"request_type",
 		"priority",
 		"reason",
-		"resident_active",
+		"resident_active", "label", "request_thursday",
 	]
 	if requests.empty:
 		return pd.DataFrame(columns=columns)
@@ -589,7 +631,7 @@ def find_hard_schedule_request_conflicts(
 
 
 def replace_schedule_requests(period_id: int, df: pd.DataFrame) -> None:
-	columns = ["resident", "resident_id", "start_date", "end_date", "request_type", "priority", "reason"]
+	columns = ["resident", "resident_id", "start_date", "end_date", "request_type", "priority", "reason", "label", "request_thursday"]
 	clean = _ensure_columns(df, columns)
 	month_start, month_end = period_date_bounds(period_id)
 	if clean.empty:
@@ -625,7 +667,9 @@ def replace_schedule_requests(period_id: int, df: pd.DataFrame) -> None:
 					"priority": priority,
 				}
 			)
-		rows.append((resident_id, start.isoformat(), end.isoformat(), request_type, priority, row.reason or ""))
+		thursday = request_type == "vacation" if pd.isna(row.request_thursday) else bool(row.request_thursday)
+		rows.append((resident_id, start.isoformat(), end.isoformat(), request_type, priority, row.reason or "",
+			"" if pd.isna(row.label) else row.label, int(thursday)))
 	_validate_schedule_request_conflicts(expanded_rows)
 
 	with get_connection() as conn:
@@ -635,8 +679,8 @@ def replace_schedule_requests(period_id: int, df: pd.DataFrame) -> None:
 		)
 		conn.executemany(
 			"""
-			INSERT INTO schedule_requests (resident_id, start_date, end_date, request_type, priority, reason)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO schedule_requests (resident_id, start_date, end_date, request_type, priority, reason, label, request_thursday)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			""",
 			rows,
 		)
@@ -650,8 +694,7 @@ def create_schedule_request(
 	priority: str | None,
 	reason: str | None = None,
 	*,
-	owner_id: int | None = None,
-) -> int:
+	owner_id: int | None = None, label="", request_thursday=None) -> int:
 	start = _coerce_date(start_date, "Start date")
 	end = _coerce_date(end_date, "End date")
 	if end < start:
@@ -661,11 +704,12 @@ def create_schedule_request(
 		raise ValueError(f"Invalid request type '{request_type}'.")
 	priority_value = default_priority_for_request_type(request_type) if priority is None or str(priority).strip() == "" else priority
 	priority = str(priority_value).strip().lower()
-	if owner_id is not None:
-		if int(resident_id) != owner_id:
-			raise ValueError("You can only manage your own availability.")
-		if request_type == "assign" or (request_type == "prefer_work" and priority == "hard"):
-			raise ValueError("Only the administrator can require an assignment.")
+	if owner_id is not None and int(resident_id) != owner_id:
+		raise ValueError("You can only manage your own availability.")
+	if request_thursday is None:
+		request_thursday = request_type == "vacation"
+	if request_thursday and request_type not in HARD_OFF_REQUEST_TYPES:
+		raise ValueError("Request a vacation Thursday with an off-call entry.")
 	if priority not in PRIORITIES:
 		raise ValueError(f"Invalid priority '{priority_value}'.")
 	active_resident_ids = set(get_residents(active_only=True)["id"].astype(int).tolist())
@@ -679,11 +723,11 @@ def create_schedule_request(
 	with get_connection() as conn:
 		cursor = conn.execute(
 			"""
-			INSERT INTO schedule_requests (resident_id, start_date, end_date, request_type, priority, reason)
-			VALUES (?, ?, ?, ?, ?, ?)
+			INSERT INTO schedule_requests (resident_id, start_date, end_date, request_type, priority, reason, label, request_thursday)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			RETURNING id
 			""",
-			(int(resident_id), start.isoformat(), end.isoformat(), request_type, priority, reason or ""),
+			(int(resident_id), start.isoformat(), end.isoformat(), request_type, priority, reason or "", label, int(request_thursday)),
 		)
 		return int(cursor.fetchone()["id"])
 
@@ -697,8 +741,7 @@ def update_schedule_request(
 	priority: str | None,
 	reason: str | None = None,
 	*,
-	owner_id: int | None = None,
-) -> None:
+	owner_id: int | None = None, label="", request_thursday=None, actor_email=None, explanation="") -> None:
 	start = _coerce_date(start_date, "Start date")
 	end = _coerce_date(end_date, "End date")
 	if end < start:
@@ -708,11 +751,12 @@ def update_schedule_request(
 		raise ValueError(f"Invalid request type '{request_type}'.")
 	priority_value = default_priority_for_request_type(request_type) if priority is None or str(priority).strip() == "" else priority
 	priority = str(priority_value).strip().lower()
-	if owner_id is not None:
-		if int(resident_id) != owner_id:
-			raise ValueError("You can only manage your own availability.")
-		if request_type == "assign" or (request_type == "prefer_work" and priority == "hard"):
-			raise ValueError("Only the administrator can require an assignment.")
+	if owner_id is not None and int(resident_id) != owner_id:
+		raise ValueError("You can only manage your own availability.")
+	if request_thursday is None:
+		request_thursday = request_type == "vacation"
+	if request_thursday and request_type not in HARD_OFF_REQUEST_TYPES:
+		raise ValueError("Request a vacation Thursday with an off-call entry.")
 	if priority not in PRIORITIES:
 		raise ValueError(f"Invalid priority '{priority_value}'.")
 	with get_connection() as conn:
@@ -727,36 +771,35 @@ def update_schedule_request(
 	expanded_rows.extend(_existing_request_conflict_rows(int(resident_id), start, end, exclude_request_id=int(request_id)))
 	_validate_schedule_request_conflicts(expanded_rows)
 
-	with get_connection() as conn:
+	with _editing("schedule_requests", request_id, owner_id, actor_email, explanation) as conn:
 		cursor = conn.execute(
 			"""
 			UPDATE schedule_requests
 			SET resident_id = ?, start_date = ?, end_date = ?, request_type = ?, priority = ?,
-				reason = ?, updated_at = CURRENT_TIMESTAMP
-			WHERE id = ? AND (? = 1 OR (resident_id = ? AND request_type != 'assign' AND NOT (request_type = 'prefer_work' AND priority = 'hard')))
+				reason = ?, label = ?, request_thursday = ?, updated_at = CURRENT_TIMESTAMP
+			WHERE id = ? AND resident_id = COALESCE(?, resident_id)
 			""",
-			(int(resident_id), start.isoformat(), end.isoformat(), request_type, priority, reason or "", int(request_id), int(owner_id is None), owner_id),
+			(int(resident_id), start.isoformat(), end.isoformat(), request_type, priority, reason or "", label, int(request_thursday), int(request_id), owner_id),
 		)
 		if cursor.rowcount == 0:
 			raise ValueError(f"Availability/preference #{request_id} was not found.")
 
 
-def delete_schedule_request(request_id: int, *, owner_id: int | None = None) -> None:
-	with get_connection() as conn:
+def delete_schedule_request(request_id: int, *, owner_id: int | None = None, actor_email=None, explanation="") -> None:
+	with _editing("schedule_requests", request_id, owner_id, actor_email, explanation) as conn:
 		cursor = conn.execute(
 			"""
 			DELETE FROM schedule_requests WHERE id = ?
-			AND (? = 1 OR (resident_id = ? AND request_type != 'assign'
-				AND NOT (request_type = 'prefer_work' AND priority = 'hard')))
+			AND resident_id = COALESCE(?, resident_id)
 			""",
-			(int(request_id), int(owner_id is None), owner_id),
+			(int(request_id), owner_id),
 		)
 		if owner_id is not None and cursor.rowcount == 0:
 			raise ValueError("This dated entry is no longer available to edit.")
 
 
 def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:
-	requests = get_schedule_requests_for_period(period_id)
+	requests = get_schedule_requests_for_period(period_id, lookahead=True)
 	recurring = get_recurring_preferences_for_period(period_id)
 	period = get_period(period_id)
 	valid_dates = set(period_dates(period_id))
@@ -788,7 +831,7 @@ def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:
 					"updated_at": request.updated_at,
 				}
 			)
-		if str(request.request_type).lower() == "vacation":
+		if request.request_thursday:
 			prior_thursday = _previous_thursday(start)
 			if prior_thursday.year == int(period["year"]) and prior_thursday.month == int(period["month"]):
 				rows.append(
@@ -819,7 +862,7 @@ def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:
 						"resident_name": preference.resident_name,
 						"work_date": work_date.isoformat(),
 						"request_type": preference.request_type,
-						"priority": "soft",
+						"priority": preference.priority,
 						"reason": preference.reason,
 						"source": "recurring",
 						"source_id": int(preference.id),
@@ -843,7 +886,7 @@ def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:
 		].itertuples(index=False, name=None)
 	)
 	if dated_positions:
-		recurring_mask = expanded["source"].eq("recurring")
+		recurring_mask = expanded["source"].eq("recurring") & expanded["priority"].eq("soft")
 		suppressed = pd.Series(
 			[(int(row.resident_id), str(row.work_date)) in dated_positions for row in expanded.itertuples()],
 			index=expanded.index,
@@ -854,7 +897,7 @@ def get_expanded_schedule_requests(period_id: int) -> pd.DataFrame:
 	other_requests = expanded[~expanded["request_type"].isin(RECURRING_PREFERENCE_TYPES)].copy()
 	if not preferences.empty:
 		preferences["priority_rank"] = preferences["priority"].map({"soft": 0, "hard": 1}).fillna(0)
-		preferences["source_rank"] = preferences["source"].map({"recurring": 0, "derived": 1, "dated": 2}).fillna(0)
+		preferences["source_rank"] = preferences["source"].map({"recurring": 0, "derived": 3, "dated": 2}).fillna(0)
 		preferences["updated_rank"] = pd.to_datetime(preferences["updated_at"], errors="coerce", utc=True)
 		preferences = preferences.sort_values(
 			["resident_id", "work_date", "request_type", "priority_rank", "source_rank", "updated_rank", "source_id"],
@@ -911,7 +954,7 @@ def get_schedule_rules(period_id: int) -> pd.DataFrame:
 	return read_sql(
 		"""
 		SELECT sr.id, sr.period_id, sr.resident_id, r.name AS resident_name,
-			sr.rule_type, sr.weekday, sr.paired_weekday, sr.comparator, sr.target_count, sr.priority, sr.reason
+			sr.rule_type, sr.weekday, sr.paired_weekday, sr.comparator, sr.target_count, sr.priority, sr.reason, sr.label
 		FROM schedule_rules sr
 		JOIN residents r ON r.id = sr.resident_id
 		WHERE sr.period_id = ?
@@ -958,14 +1001,17 @@ def replace_schedule_rules(period_id: int, df: pd.DataFrame) -> None:
 		rule_type = str(row.rule_type or "weekday_count").strip().lower()
 		if rule_type not in SCHEDULE_RULE_TYPES:
 			raise ValueError("Only weekday_count, weekday_pair_count, and away_rotation rules are supported.")
-		weekday = 0 if rule_type == "away_rotation" else _coerce_weekday(row.weekday)
+		weekday = 4 if rule_type == "city_of_hope" else (0 if rule_type == "away_rotation" else _coerce_weekday(row.weekday))
 		paired_weekday = None
 		if rule_type == "weekday_pair_count":
 			paired_weekday = _coerce_weekday(row.paired_weekday)
 		comparator = "exactly" if rule_type == "away_rotation" else str(row.comparator or "exactly").strip().lower()
 		if rule_type != "away_rotation" and comparator != "exactly":
 			raise ValueError("Only exactly rules are supported.")
-		target_count = 0 if rule_type == "away_rotation" else int(pd.to_numeric(row.target_count, errors="raise"))
+		if rule_type == "city_of_hope":
+			paired_weekday, target_count = 5, 1
+		else:
+			target_count = 0 if rule_type == "away_rotation" else int(pd.to_numeric(row.target_count, errors="raise"))
 		if target_count < 0:
 			raise ValueError("Rule target count cannot be negative.")
 		priority = str(row.priority or "hard").strip().lower()
@@ -995,7 +1041,11 @@ def create_schedule_rule(
 	target_count: int | None = None,
 	priority: str = "hard",
 	reason: str = "",
-) -> None:
+	*, owner_id=None, label="") -> None:
+	if owner_id is not None and int(resident_id) != owner_id:
+		raise ValueError("You can only manage your own monthly rules.")
+	if int(resident_id) not in set(get_residents(active_only=True)["id"]):
+		raise ValueError("Select a valid active resident.")
 	rule_type, weekday_value, paired_weekday_value, target_count_value, priority = _coerce_schedule_rule_values(
 		rule_type=rule_type,
 		weekday=weekday,
@@ -1008,9 +1058,9 @@ def create_schedule_rule(
 		conn.execute(
 			"""
 			INSERT INTO schedule_rules (
-				period_id, resident_id, rule_type, weekday, paired_weekday, comparator, target_count, priority, reason
+				period_id, resident_id, rule_type, weekday, paired_weekday, comparator, target_count, priority, reason, label
 			)
-			VALUES (?, ?, ?, ?, ?, 'exactly', ?, ?, ?)
+			VALUES (?, ?, ?, ?, ?, 'exactly', ?, ?, ?, ?)
 			""",
 			(
 				int(period_id),
@@ -1020,7 +1070,7 @@ def create_schedule_rule(
 				paired_weekday_value,
 				target_count_value,
 				priority,
-				str(reason or ""),
+				str(reason or ""), label,
 			),
 		)
 
@@ -1035,7 +1085,11 @@ def update_schedule_rule(
 	target_count: int | None = None,
 	priority: str = "hard",
 	reason: str = "",
-) -> None:
+	*, owner_id=None, label="", actor_email=None, explanation="") -> None:
+	if owner_id is not None and int(resident_id) != owner_id:
+		raise ValueError("You can only manage your own monthly rules.")
+	if int(resident_id) not in set(get_residents(active_only=True)["id"]):
+		raise ValueError("Select a valid active resident.")
 	rule_type, weekday_value, paired_weekday_value, target_count_value, priority = _coerce_schedule_rule_values(
 		rule_type=rule_type,
 		weekday=weekday,
@@ -1044,12 +1098,12 @@ def update_schedule_rule(
 		priority=priority,
 	)
 
-	with get_connection() as conn:
+	with _editing("schedule_rules", rule_id, owner_id, actor_email, explanation) as conn:
 		cursor = conn.execute(
 			"""
 			UPDATE schedule_rules
 			SET resident_id = ?, rule_type = ?, weekday = ?, paired_weekday = ?, comparator = 'exactly',
-				target_count = ?, priority = ?, reason = ?
+				target_count = ?, priority = ?, reason = ?, label = ?
 			WHERE id = ? AND period_id = ?
 			""",
 			(
@@ -1059,7 +1113,7 @@ def update_schedule_rule(
 				paired_weekday_value,
 				target_count_value,
 				priority,
-				str(reason or ""),
+				str(reason or ""), label,
 				int(rule_id),
 				int(period_id),
 			),
@@ -1068,9 +1122,10 @@ def update_schedule_rule(
 			raise ValueError(f"Scheduling rule #{rule_id} was not found for the selected month.")
 
 
-def delete_schedule_rule(rule_id: int, period_id: int) -> None:
-	with get_connection() as conn:
-		conn.execute("DELETE FROM schedule_rules WHERE id = ? AND period_id = ?", (int(rule_id), int(period_id)))
+def delete_schedule_rule(rule_id: int, period_id: int, *, owner_id=None, actor_email=None, explanation="") -> None:
+	with _editing("schedule_rules", rule_id, owner_id, actor_email, explanation) as conn:
+		if not conn.execute("DELETE FROM schedule_rules WHERE id = ? AND period_id = ?", (int(rule_id), int(period_id))).rowcount:
+			raise ValueError("This rule belongs to another month.")
 
 
 def get_assignments(period_id: int) -> pd.DataFrame:
@@ -1264,6 +1319,8 @@ def _coerce_schedule_rule_values(
 	if priority not in PRIORITIES:
 		raise ValueError(f"Invalid priority '{priority}'.")
 
+	if rule_type == "city_of_hope":
+		return rule_type, 4, 5, 1, priority
 	if rule_type == "away_rotation":
 		return rule_type, 0, None, 0, priority
 
@@ -1716,7 +1773,7 @@ def _previous_month(month_start: date) -> date:
 def weekday_rule_groups(rule, dates: list[date]) -> list[list[tuple[str, ...]]]:
 	"""Return the date groups whose completed shifts count toward a weekday rule."""
 	first = [(day.isoformat(),) for day in dates if day.weekday() == int(rule.weekday)]
-	if rule.rule_type != "weekday_pair_count":
+	if rule.rule_type not in {"weekday_pair_count", "city_of_hope"}:
 		return [first]
 	second = [(day.isoformat(),) for day in dates if day.weekday() == int(rule.paired_weekday)]
 	date_set = set(dates)
@@ -1725,6 +1782,8 @@ def weekday_rule_groups(rule, dates: list[date]) -> list[list[tuple[str, ...]]]:
 		next_day = day + timedelta(days=1)
 		if day.weekday() == int(rule.weekday) and next_day in date_set and next_day.weekday() == int(rule.paired_weekday):
 			pairs.append((day.isoformat(), next_day.isoformat()))
+	if rule.rule_type == "city_of_hope":
+		return [pairs, first, second, [(d.isoformat(),) for d in dates if d.weekday() not in {4, 5}]]
 	return [pairs, first, second]
 
 
@@ -1739,7 +1798,7 @@ def explicit_hard_rule_dates(rules: pd.DataFrame, hard_work: pd.DataFrame, dates
 	for row in hard_work.itertuples():
 		allowed.setdefault(int(row.resident_id), set()).add(str(row.work_date))
 	for row in rules.itertuples():
-		if row.priority != "hard" or row.rule_type not in {"weekday_count", "weekday_pair_count"} or int(row.target_count) <= 0:
+		if row.priority != "hard" or row.rule_type not in {"weekday_count", "weekday_pair_count", "city_of_hope"} or int(row.target_count) <= 0:
 			continue
 		if row.rule_type == "weekday_pair_count" and pd.isna(row.paired_weekday):
 			continue
@@ -1786,6 +1845,7 @@ def _validate_manual_changes(period_id: int, replacements: dict[int, int]) -> No
 				if not assigned.issubset(away_dates.get(resident_id, set())):
 					raise ValueError("This edit would violate a hard away rotation.")
 				continue
-			for group in weekday_rule_groups(rule, dates):
-				if sum(assigned.issuperset(shift_dates) for shift_dates in group) != int(rule.target_count):
+			for index, group in enumerate(weekday_rule_groups(rule, dates)):
+				target = 0 if rule.rule_type == "city_of_hope" and index == 3 else int(rule.target_count)
+				if sum(assigned.issuperset(shift_dates) for shift_dates in group) != target:
 					raise ValueError("This edit would violate a hard weekday scheduling rule.")
