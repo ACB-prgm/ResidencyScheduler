@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import streamlit as st
-from residency_scheduler import history, repository as repo
+from residency_scheduler import history, repository as repo, review
 from streamlit_calendar import calendar
 
-from residency_scheduler.auth import is_administrator, require_page_auth
+from residency_scheduler.auth import active_resident_id, is_administrator, require_page_auth
 from residency_scheduler.calendar import vacations
 from residency_scheduler.calendar.google import (
 	find_existing_period_events,
@@ -16,10 +16,8 @@ from residency_scheduler.calendar.google import (
 from residency_scheduler.calendar.ical import build_fullcalendar_events, build_ical_calendar
 from residency_scheduler.cache import (
 	clear_month_data_cache,
-	get_cached_expanded_schedule_requests,
 	get_cached_resident_options,
 	get_cached_residents,
-	get_cached_workload_summary_for_scope,
 )
 from residency_scheduler.repository import (
 	delete_schedule_assignments,
@@ -110,6 +108,7 @@ def confirm_run(period_id, month_label, max_time):
 			result = solve_period(period_id, max_time_seconds=max_time)
 
 		if result.assignments:
+			st.session_state["restored_draft"] = period_id
 			flash_success(f"Schedule generated. Solver status: {result.status}.")
 		else:
 			flash_error(f"Solver status: {result.status}.")
@@ -129,6 +128,8 @@ with st.spinner("Loading calendar…", show_time=True):
 	draft = repo.get_assignments(period_id)
 	public = history.materialize(period_id, published["payload"]) if published else None
 	show_draft = not published
+	if st.session_state.pop("restored_draft", None) == period_id:
+		st.session_state[f"view_{period_id}"] = "Working draft"
 	if published and can_manage_schedule and history.pairs(public) != history.pairs(draft):
 		show_draft = st.radio("Schedule version", ["Published", "Working draft"], horizontal=True, key=f"view_{period_id}") == "Working draft"
 	assignments = draft if show_draft else public
@@ -140,12 +141,14 @@ elif published:
 elif not draft.empty:
 	st.caption("Draft · Awaiting first publication")
 
+review.settings(period, can_manage_schedule)
+
 if can_manage_schedule and not unverified:
 	max_time = st.slider("Solver max time, seconds", min_value=5, max_value=120, value=120, step=5,
 		help="A longer search gives the scheduler more time to improve the result.")
 	if st.button("Run Scheduler", type="primary"):
 		confirm_run(period_id, month_label, max_time)
-	with st.expander("Recent drafts"):
+	with st.expander("Schedule history"):
 		versions = repo.read_sql("SELECT * FROM schedule_versions WHERE period_id=? AND kind='draft' ORDER BY id DESC", (period_id,))
 		if versions.empty:
 			st.caption("The last three generated drafts will appear here.")
@@ -154,7 +157,12 @@ if can_manage_schedule and not unverified:
 			version = options[st.selectbox("Preview draft", options.keys())]
 			st.dataframe(history.materialize(period_id, version.payload)[["work_date", "resident_name"]], hide_index=True)
 			if st.button("Restore as working draft"):
-				history.restore(period_id, version.id)
+				try:
+					history.restore(period_id, version.id)
+				except ValueError as exc:
+					st.error(str(exc))
+					st.stop()
+				st.session_state["restored_draft"] = period_id
 				clear_month_data_cache()
 				st.rerun()
 
@@ -200,58 +208,23 @@ if not assignments.empty:
 		key=f"assignment_calendar_{period_id}",
 	)
 
-	st.markdown("### Workload summary")
-	workload_range = st.radio(
-		"Workload range",
-		["Month", "L3M", "Academic YTD"],
-		horizontal=True,
-		label_visibility="collapsed",
-		key=f"workload_range_{period_id}",
-	)
-	summary = get_cached_workload_summary_for_scope(period_id, workload_range)
-	st.caption(f"Showing workload: {workload_range}")
-	violations = repo.get_preference_violations(period_id) if can_manage_schedule else None
-	metric_cols = st.columns(3)
-	metric_cols[0].metric("Total shifts", int(summary["total_shifts"].sum()) if not summary.empty else 0)
-	metric_cols[1].metric("Workload points", f"{summary['workload_points'].sum():.1f}" if not summary.empty else "0.0")
-	if can_manage_schedule:
-		metric_cols[2].metric("Violations", len(violations))
-	display_summary = summary.rename(
-		columns={
-			"resident_name": "Resident",
-			"total_shifts": "Total Shifts",
-			"weekday_shifts": "Weekday Shifts",
-			"friday_shifts": "Friday Shifts",
-			"saturday_shifts": "Saturday Shifts",
-			"sunday_shifts": "Sunday Shifts",
-			"workload_points": "Workload Points",
-			"hard_assigned_shifts": "Hard Assigned Shifts",
-			"manual_shifts": "Manual Shifts",
-		}
-	)
-	st.dataframe(
-		display_summary,
-		width="stretch",
-		hide_index=True,
-		column_config={"Workload Points": st.column_config.NumberColumn(format="%.1f")},
-		key=f"workload_summary_{period_id}_{workload_range.lower()}",
-	)
-
+	review.dashboard(period_id, assignments, month_label, can_manage_schedule)
+	expanded_requests = repo.get_expanded_schedule_requests(period_id)
+	assigned = history.pairs(assignments)
+	misses = [row for row in expanded_requests.itertuples() if row.source == "derived"
+		and (row.work_date, row.resident_id) not in assigned]
+	for missed in misses:
+		if can_manage_schedule or missed.resident_id == active_resident_id(auth_session):
+			st.warning(f"{missed.resident_name} · Pre-vacation Thursday unavailable on {missed.work_date}.")
 	if can_manage_schedule and show_draft and not unverified:
-		st.markdown("### Preference violations")
-		if violations.empty:
-			st.success("No soft time-off violations in the current schedule.")
-		else:
-			display_violations = violations.rename(columns={"reason": "Description"})
-			st.dataframe(display_violations, width="stretch", hide_index=True)
-
+		st.markdown("### Request review")
+		review.corrections(period_id, assignments, expanded_requests)
 		with st.expander("Edit Assignment"):
 			residents = get_cached_residents(active_only=True)
 			editable_assignments = assignments[assignments["is_locked"].astype(int) == 0]
 			if residents.empty or editable_assignments.empty:
 				st.info("No unlocked assignments are available for manual edits.")
 			else:
-				expanded_requests = get_cached_expanded_schedule_requests(period_id)
 				assignment_options = {
 					f"{row.work_date} · {row.resident_name}": int(row.id)
 					for row in editable_assignments.itertuples()
@@ -293,6 +266,9 @@ if not assignments.empty:
 							],
 						)
 						has_hard_conflict = _render_preference_impact_notice(impacts)
+						candidate = assignments.copy()
+						candidate.loc[candidate.id == assignment_id, "resident_id"] = new_resident_id
+						review.impact(period_id, assignments, candidate)
 						if st.button("Save reassignment", type="primary", disabled=has_hard_conflict):
 							try:
 								update_assignment_resident(
@@ -351,6 +327,10 @@ if not assignments.empty:
 							],
 						)
 						has_hard_conflict = _render_preference_impact_notice(impacts)
+						candidate = assignments.copy()
+						candidate.loc[candidate.id == from_assignment_id, "resident_id"] = to_assignment.resident_id
+						candidate.loc[candidate.id == to_assignment_id, "resident_id"] = from_assignment.resident_id
+						review.impact(period_id, assignments, candidate)
 						if st.button("Save swap", type="primary", disabled=has_hard_conflict):
 							try:
 								swap_assignment_residents(

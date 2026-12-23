@@ -243,7 +243,7 @@ def init_db() -> None:
 				if legacy:
 					conn.execute("""INSERT INTO schedule_versions(period_id, kind, payload)
 						SELECT DISTINCT period_id, 'unverified', '[]' FROM assignments""")
-				seed_calendar_months(conn)
+				seed_calendar_months(conn, start_year=date.today().year - 2, years=12)
 				if conn.dialect == "sqlite":
 					violation = conn.execute("PRAGMA foreign_key_check").fetchone()
 					if violation is not None:

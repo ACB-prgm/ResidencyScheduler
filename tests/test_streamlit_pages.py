@@ -220,15 +220,13 @@ def test_generate_schedule_places_weighted_workload_summary_below_calendar(isola
 
 	assert not app.exception
 	markdown_values = [item.value for item in app.markdown]
-	assert markdown_values.index("### Calendar") < markdown_values.index("### Workload summary")
+	assert "### Calendar" in markdown_values
+	assert [tab.label for tab in app.tabs] == ["Workload summary", "Academic-year fairness", "Compare Monthly Workloads"]
 	workload_table = next(item.value for item in app.dataframe if "Workload Points" in item.value.columns)
 	assert list(workload_table.columns) == [
 		"Resident",
 		"Total Shifts",
-		"Weekday Shifts",
-		"Friday Shifts",
-		"Saturday Shifts",
-		"Sunday Shifts",
+		"Mon–Wed", "Thursday", "Friday", "Saturday", "Sunday", "Holiday",
 		"Workload Points",
 		"Hard Assigned Shifts",
 		"Manual Shifts",
