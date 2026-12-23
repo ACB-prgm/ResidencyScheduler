@@ -136,7 +136,7 @@ with st.spinner("Retrieving call assignments…", show_time=True):
 	show_draft = not published
 	if st.session_state.pop("restored_draft", None) == period_id:
 		st.session_state[f"view_{period_id}"] = "Working draft"
-	if published and can_manage_schedule and history.pairs(public) != history.pairs(draft):
+	if published and can_manage_schedule and not draft.empty and history.pairs(public) != history.pairs(draft):
 		show_draft = st.radio("Schedule version", ["Published", "Working draft"], horizontal=True, key=f"view_{period_id}") == "Working draft"
 	assignments = draft if show_draft else public
 
@@ -466,7 +466,7 @@ if can_manage_schedule:
 
 			if existing_event_ids and not unverified and not exporting:
 				st.warning("Existing schedule events need review before first publication.")
-				if st.button("Verify this month against Calendar"):
+				if not draft.empty and st.button("Verify this month against Calendar"):
 					try:
 						reconcile(period_id, calendar_id, auth_session)
 						st.rerun()
@@ -492,9 +492,9 @@ if can_manage_schedule:
 						st.rerun()
 					except Exception as exc:
 						st.error(str(exc))
-			if unverified and existing_event_ids and can_publish:
+			if existing_event_ids and not exporting:
 				with st.expander("Review differences with the published calendar"):
-					st.caption("If the local draft differs, verify the complete Google Calendar month. Confirming saves that publication for fairness and keeps the local draft.")
+					st.caption("Verify the complete Google Calendar month. Confirming saves that publication for fairness and keeps any local draft.")
 					if st.checkbox("Preview Google assignments", key=f"review_{period_id}_{calendar_id}"):
 						try:
 							remote = preview_publication(period_id, calendar_id, auth_session)

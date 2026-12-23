@@ -171,6 +171,22 @@ def test_generate_schedule_defaults_solver_max_time_to_120_seconds(isolated_db):
 	assert max_time.value == 120
 
 
+def test_calendar_history_can_be_reviewed_without_a_local_draft(isolated_db, monkeypatch):
+	from residency_scheduler.calendar import google
+
+	monkeypatch.setattr(google, "list_calendars", lambda session: [
+		{"id": "call", "summary": "Call", "accessRole": "writer"}])
+	monkeypatch.setattr(google, "find_existing_period_events", lambda *args: ["existing"])
+	app = AppTest.from_file(str(ROOT / "pages/4_Generate_Schedule.py"))
+	app.session_state[AUTH_SESSION_KEY] = authenticated_session()
+	app.run(timeout=5)
+
+	assert not app.exception
+	assert "Preview Google assignments" in [item.label for item in app.checkbox]
+	assert "Verify this month against Calendar" not in [item.label for item in app.button]
+	assert next(item for item in app.button if item.label == "Publish to Google Calendar").disabled
+
+
 def test_generate_schedule_wipe_requires_confirmation_and_deletes_only_local_assignments(isolated_db):
 	period_id = get_or_create_schedule_period(date.today().year, date.today().month, required_count=1)
 	save_assignments(period_id, [{"work_date": date.today().replace(day=1).isoformat(), "resident_id": 1}])
