@@ -15,7 +15,7 @@ from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
 
-from residency_scheduler import auth, history
+from residency_scheduler import auth, history, repository as repo
 from residency_scheduler.calendar import vacations
 from residency_scheduler.db import get_connection, get_engine, scheduling_transaction
 from residency_scheduler.repository import validate_assignments, get_app_state, get_assignments, get_period, period_dates, set_app_state
@@ -358,7 +358,34 @@ def _credentials_from_auth_session(auth_session: dict[str, Any]) -> Credentials:
 	return credentials
 
 
-def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=False):
+def _calendar_snapshot(period, events):
+	roster = {r.name.strip().casefold(): r for r in repo.get_residents().itertuples()}
+	rows = []
+	for event in events.values():
+		resident = roster.get(event.get("summary", "").strip().casefold())
+		day = event.get("start", {}).get("date")
+		assignment_id = event["extendedProperties"]["private"].get("rs_assignment_id", "")
+		if not resident or not day or not str(assignment_id).isdigit():
+			raise ValueError("Review unknown residents, dates and assignment metadata in the call calendar.")
+		rows.append(dict(id=int(assignment_id), work_date=day, resident_id=resident.id,
+			resident_name=resident.name, source="calendar", is_locked=0))
+	if not rows or Counter(row["work_date"] for row in rows) != dict.fromkeys(period_dates(period["id"]), period["required_count"]):
+		raise ValueError("The call calendar has missing or extra shifts. Verify coverage first.")
+	frame = pd.DataFrame(rows).sort_values(["work_date", "id"])
+	if frame.id.duplicated().any() or len(history.pairs(frame)) != len(frame):
+		raise ValueError("Review duplicate calendar assignments before confirming history.")
+	return frame
+
+
+def preview_publication(period_id, calendar_id, session, service=None):
+	if not auth.is_administrator(session):
+		raise PermissionError("Only admins can reconcile history.")
+	period = get_period(period_id)
+	events = _list_existing_period_events(service or get_calendar_service(session), calendar_id, period)
+	return _calendar_snapshot(period, events)
+
+
+def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=False, reviewed_calendar=None):
 	"""Verify both coverage and identities. Never infer a publication from a local event ID."""
 	if not auth.is_administrator(auth_session):
 		raise PermissionError("Only an administrator can reconcile history.")
@@ -373,6 +400,15 @@ def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=
 			conn.execute("DELETE FROM schedule_versions WHERE period_id=? AND kind='unverified'", (period_id,))
 			history.archive_draft(period_id)
 			return
+		if reviewed_calendar is not None:
+			if history.latest(period_id):
+				raise ValueError("This month already has a confirmed publication.")
+			remote = _calendar_snapshot(period, events)
+			if history.encode(remote) != reviewed_calendar:
+				raise ValueError("The call calendar changed. Review the new assignments first.")
+			history.archive_draft(period_id)
+			history.confirm(period_id, calendar_id, remote)
+			return
 		expected = Counter((r.work_date, r.resident_name.strip().casefold()) for r in frame.itertuples())
 		actual = Counter((event.get("start", {}).get("date"), event.get("summary", "").strip().casefold())
 			for event in events.values())
@@ -380,8 +416,9 @@ def reconcile(period_id, calendar_id, auth_session, service=None, *, mark_draft=
 				or any(n != 1 for n in actual.values())):
 			raise ValueError(f"History incomplete. Missing or different calls: {list(expected - actual)[:5]}. "
 				f"Extra or duplicate calls: {list(actual - expected)[:5]}. Check staffing and resident names.")
-		if history.latest(period_id):
-			raise ValueError("This month already has a confirmed publication.")
+		previous = history.latest(period_id)
+		if previous and history.pairs(history.materialize(period_id, previous["payload"])) != history.pairs(frame):
+			raise ValueError("Schedule changes require resident approval.")
 		history.confirm(period_id, calendar_id, frame)
 
 

@@ -478,3 +478,22 @@ def test_app_open_retries_only_the_reviewed_first_export(isolated_google_db, mon
 	assert not history.latest(pid, "publishing")
 	assert history.latest(pid)["payload"] == pending["payload"]
 	assert len(get_assignments(pid)) == 1
+
+
+def test_admin_reconciles_reviewed_google_version_and_keeps_working_draft(isolated_google_db):
+	from residency_scheduler import history, repository as repo
+	pid = _august_schedule()
+	frame = get_assignments(pid)
+	events = [dict(google.build_assignment_event(repo.get_period(pid), row), id=str(row.id))
+		for row in frame.itertuples()]
+	service = FakeCalendarService(events=events)
+	save_assignments(pid, [{"work_date": "2026-08-01", "resident_id": 2}])
+	preview = google.preview_publication(pid, "call", auth_session(), service)
+	events[0]["summary"] = "Ben"
+	with pytest.raises(ValueError, match="changed"):
+		google.reconcile(pid, "call", auth_session(), service, reviewed_calendar=history.encode(preview))
+	events[0]["summary"] = "Ada"
+	google.reconcile(pid, "call", auth_session(), service, reviewed_calendar=history.encode(preview))
+	assert len(get_assignments(pid)) == 1
+	assert history.pairs(history.materialize(pid, history.latest(pid)["payload"])) == history.pairs(frame)
+	assert service.actions == []

@@ -12,6 +12,7 @@ from residency_scheduler.calendar.google import (
 	find_existing_period_events,
 	has_calendar_scopes,
 	list_calendars,
+	preview_publication,
 	publish_period_to_calendar,
 	reconcile,
 )
@@ -121,7 +122,9 @@ def confirm_run(period_id, month_label, max_time):
 		st.rerun()
 
 
-with st.spinner("Loading calendar…", show_time=True):
+loading = st.empty()
+loading.info("Loading calendar…")
+with st.spinner("Retrieving call assignments…", show_time=True):
 	period_id = render_page_header("View and Generate Schedule", "Review call coverage and workload for the selected month.", month_location="generate")
 	period = repo.get_period(period_id)
 	month_label = f"{period['year']}-{period['month']:02d}"
@@ -215,6 +218,7 @@ if not assignments.empty:
 		key=f"assignment_calendar_{period_id}",
 	)
 
+	loading.empty()
 	if published:
 		change_ui.published_changes(period_id, published, public, draft if show_draft else None, auth_session)
 	review.dashboard(period_id, assignments, month_label, can_manage_schedule)
@@ -365,6 +369,7 @@ if not assignments.empty:
 			type="primary",
 		)
 else:
+	loading.empty()
 	st.info("No assignments have been generated for this month yet.")
 
 render_user_guide("View and Generate Schedule", """
@@ -487,6 +492,19 @@ if can_manage_schedule:
 						st.rerun()
 					except Exception as exc:
 						st.error(str(exc))
+			if unverified and existing_event_ids and can_publish:
+				with st.expander("Review differences with the published calendar"):
+					st.caption("If the local draft differs, verify the complete Google Calendar month. Confirming saves that publication for fairness and keeps the local draft.")
+					if st.checkbox("Preview Google assignments", key=f"review_{period_id}_{calendar_id}"):
+						try:
+							remote = preview_publication(period_id, calendar_id, auth_session)
+							st.dataframe(remote[["work_date", "resident_name"]], hide_index=True)
+							reviewed = history.encode(remote)
+							if st.button("Confirm these published assignments", key="confirm_" + sha256(reviewed.encode()).hexdigest()):
+								reconcile(period_id, calendar_id, auth_session, reviewed_calendar=reviewed)
+								st.rerun()
+						except Exception as exc:
+							st.error(str(exc))
 			connected = calendar_id == repo.get_app_state("schedule_calendar") and bool(repo.get_app_state("schedule_credential"))
 			if not connected and not unverified:
 				st.info("Connect this schedule calendar under Calendar connections to enable automatic publication after approvals.")
