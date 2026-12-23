@@ -146,6 +146,10 @@ def test_new_vacation_flags_conflicting_published_shift_without_changing_it(vaca
 	assert history.latest(period_id)["payload"] == before["payload"]
 	pd.testing.assert_frame_equal(repo.get_assignments(period_id), assignments)
 
+	ben = int(repo.get_residents().iloc[1]["id"])
+	history.confirm(period_id, "test-call-calendar", assignments.assign(resident_id=ben))
+	assert not repo.get_app_state("vacation_conflicts")
+
 
 @pytest.mark.parametrize("operation", [google.publish_period_to_calendar, google.wipe_period_from_calendar])
 def test_admin_cannot_write_schedule_events_to_vacation_calendar(vacation_setup, operation):

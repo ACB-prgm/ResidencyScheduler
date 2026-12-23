@@ -63,6 +63,20 @@ def confirm(period_id, calendar_id, assignments):
 		conn.execute("DELETE FROM schedule_versions WHERE period_id=? AND kind='unverified'", (period_id,))
 		conn.execute("INSERT INTO schedule_versions(period_id, kind, payload, calendar_id) VALUES (?, 'published', ?, ?)",
 			(period_id, encode(assignments), calendar_id))
+		if repo.get_app_state("vacation_calendar"):
+			refresh_vacation_conflicts()
+
+
+def refresh_vacation_conflicts():
+	with get_connection() as conn:
+		rows = conn.execute("SELECT resident_id, start_date, end_date FROM vacations").fetchall()
+	year = academic_year(date.today())
+	conflicts = set()
+	for version in confirmed((year-1)*100+7, (year+11)*100+7):
+		for item in json.loads(version["payload"]):
+			if any(item["resident_id"] == row["resident_id"] and row["start_date"] <= item["work_date"] <= row["end_date"] for row in rows):
+				conflicts.add(item["work_date"])
+	repo.set_app_state("vacation_conflicts", ", ".join(sorted(conflicts)) or None)
 
 
 def archive_draft(period_id):

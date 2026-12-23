@@ -162,9 +162,4 @@ def sync(service=None):
 		if rows:
 			conn.executemany("INSERT INTO vacations(resident_id,start_date,end_date,thursday) VALUES (?,?,?,?)", rows)
 		repo.set_app_state("vacation_sync", started)
-		conflicts = []
-		for version in history.confirmed((year-1)*100+7, (year+11)*100+7):
-			for item in json.loads(version["payload"]):
-				if any(item["resident_id"] == rid and start <= item["work_date"] <= end for rid, start, end, _ in rows):
-					conflicts.append(item["work_date"])
-		repo.set_app_state("vacation_conflicts", ", ".join(sorted(set(conflicts))) or None)
+		history.refresh_vacation_conflicts()
